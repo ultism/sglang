@@ -33,10 +33,23 @@
   `feat/ergo-fused-kernels` 分支：非门控 ReLU²+MXFP8 量化、路由
   RMSNorm+加权归并；136/137 正确性与 decode 形状（1–128）通过，
   MUSA Graph 重放 10 次逐位一致。
+- **双机 tiny 端到端已跑通**：138/139、16×MTT S5000、
+  TP16/EP16（每 rank 1 个本地专家），模型为 1 层、16 专家、vocab 1024
+  的 `/mnt/share/user/lizizhou/ergo-tiny`。completion、chat、
+  16/128/1024/1900 token 输入和 4 并发均通过；默认 decode graph
+  `bs=[1,2,4]` 在两个节点均捕获成功，生成结果正常。
+  “hello world”在 graph 关闭/开启下输出逐 token 一致。首次出现的
+  prefill 形状可能触发约 50–60 s 的 JIT/初始化；同一形状重复请求
+  约 0.07 s，完整回归中 16/128/1024/1900 token 请求均约 0.2 s，
+  4 并发约 0.25 s。不能把首次 JIT 时间当成稳态性能。
+- 为跑通 tiny 服务补齐了两个运行时问题：
+  - MUSA capability 3.1 不再套用 CUDA `sm_80` 的 MXFP4 配置门禁；
+  - W4A8 专家路径显式接收 FP32 激活，避免 BF16 输入触发算子 dtype
+    断言。
 
 ## 待接入
 
-1. **W4A8 专家前向**：torch 原生算子已就绪
+1. **W4A8 专家前向优化**：torch 原生算子已就绪并接入模型
    （`python/sglang/kernels/csrc/ergo_musa/`，`TORCH_LIBRARY`，无
    pybind，`torch.ops.ergo_musa.*`）：
    - `quant_mxfp8` / `relu2_mxfp8`（含动态行数版本）、
@@ -50,7 +63,7 @@
      权重与 norm scale。当前 EP>1 走 correctness-first all-reduce：
      每 rank 对全部 token 算本地专家后归并，保证语义正确；后续再替换为
      MUSA DeepEP dispatch/combine。待办：按 prefill 大 T 评估固定任务网格
-     的开销。
+     的开销，并接入 DeepEP。
 2. **注意力后端**：Ergo 是 GQA + 混合 SWA/全局，不是 MLA/DSA。
    需要在原生 MUSA FA 后端上验证 `RadixAttention` 的 hybrid layer
    配置与 KV pool；QK-norm/RoPE 先走通用路径，FP8 KV 可后置。
@@ -60,9 +73,29 @@
 4. **权重加载器**：按官方 checkpoint 名对齐（无 `model.` 前缀），
    路由权重按 EP rank 切片，gate/router_bias 全量复制；attention
    wqkv 走 QKVParallelLinear 的 fused shard loader。
-5. **PD 混合调度与整模验证**：prefill/decode 混跑、整模型 graph
-   capture、KV 容量/长上下文、精度对拍、TTFT/TPOT/吞吐。
-   DSpark 为可选路径。
+5. **PD 混合调度与整模验证**：tiny 的双机基础链路和 decode graph
+   已验证；完整模型还需 prefill/decode 混跑、整模型精度对拍、
+   KV 容量/长上下文、TTFT/TPOT/吞吐。DSpark 为可选路径。
+
+## 当前运行现场
+
+- 138/139 复用了本机 vLLM 容器的宿主机驱动挂载和网络环境：
+  `libmusa.so.1` / `libmtml.so` 挂到 `/opt/host-driver`，
+  `LD_LIBRARY_PATH=/opt/host-driver:...`，
+  `MCCL_IB_GID_INDEX=3`、
+  `MCCL_IB_HCA=mlx5_1,mlx5_2,mlx5_4,mlx5_5,mlx5_8,mlx5_9`、
+  `MCCL_SOCKET_IFNAME=bond0`、`GLOO_SOCKET_IFNAME=bond0`、
+  `TORCH_MUSA_ARCH_LIST=31`、`MATE_MUSA_ARCH_LIST=3.1`。
+  这样跨机 Gloo/MCCL 可以直接初始化，不需要停掉现有 vLLM 容器。
+- tiny 启动脚本为 `/tmp/opencode/start_ergo_tiny.sh`，容器入口为
+  `/tmp/opencode/run_ergo_tiny_container.sh`，端口 30000 只在 rank 0
+  提供 HTTP。验证脚本已纳入仓库 `tools/ergo/tiny_e2e_test.py`
+  （可用 `ERGO_BASE_URL` / `ERGO_MODEL` 覆盖默认地址和模型名）。
+- 136/137 完整模型曾按 TP16/EP16、上下文 8192、
+  `mem_fraction_static=0.85` 启动，但两节点都在 MCCL
+  `ncclCommInitRank` 报 `unhandled system error`，尚未进入权重加载。
+  下一步应把 138/139 已验证的宿主机驱动挂载和 MCCL/Gloo 环境原样用于
+  136/137，而不是回退单卡或改并行拓扑。
 
 ## 构建与环境注意
 
