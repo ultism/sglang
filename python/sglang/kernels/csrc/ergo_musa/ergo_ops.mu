@@ -1,0 +1,188 @@
+#include <torch/library.h>
+#include <torch/extension.h>
+#include <ATen/ATen.h>
+#include <musa_runtime.h>
+
+#include "torch_musa/csrc/core/MUSAStream.h"
+
+#include "relu2_mxfp8_k32.cuh"
+#include "route_rmsnorm_weighted_sum.cuh"
+#include "w4a8_grouped_m16_n64.cuh"
+
+namespace {
+
+void check_musa(const at::Tensor& tensor, const char* name) {
+  TORCH_CHECK(tensor.is_musa(), name, " must be a MUSA tensor");
+  TORCH_CHECK(tensor.is_contiguous(), name, " must be contiguous");
+}
+
+void relu2_mxfp8(
+    const at::Tensor& up,
+    at::Tensor activated,
+    at::Tensor q,
+    at::Tensor scales,
+    int64_t rows,
+    int64_t intermediate) {
+  check_musa(up, "up");
+  check_musa(activated, "activated");
+  check_musa(q, "q");
+  check_musa(scales, "scales");
+  TORCH_CHECK(up.scalar_type() == at::kFloat, "up must be float32");
+  TORCH_CHECK(activated.scalar_type() == at::kFloat, "activated must be float32");
+  TORCH_CHECK(q.scalar_type() == at::kByte, "q must be uint8");
+  TORCH_CHECK(scales.scalar_type() == at::kFloat, "scales must be float32");
+  TORCH_CHECK(intermediate % ergo_musa::kActivationGroup == 0,
+              "intermediate must be divisible by 32");
+  TORCH_CHECK(up.numel() == rows * intermediate, "up shape mismatch");
+  TORCH_CHECK(activated.numel() == rows * intermediate,
+              "activated shape mismatch");
+  TORCH_CHECK(q.numel() == rows * intermediate, "q shape mismatch");
+  TORCH_CHECK(scales.numel() == rows * (intermediate / 32),
+              "scales shape mismatch");
+
+  const int groups = static_cast<int>(intermediate / 32);
+  musaStream_t stream = at::musa::getCurrentMUSAStream();
+  ergo_musa::relu2_mxfp8_k32_kernel<<<rows * groups, 32, 0, stream>>>(
+      up.data_ptr<float>(), activated.data_ptr<float>(),
+      q.data_ptr<uint8_t>(), scales.data_ptr<float>(),
+      static_cast<int>(rows), static_cast<int>(intermediate));
+}
+
+void route_rmsnorm_weighted_sum(
+    const at::Tensor& expert_out,
+    const at::Tensor& expert_ids,
+    const at::Tensor& route_weights,
+    const at::Tensor& norm_scales,
+    at::Tensor normalized_scratch,
+    at::Tensor output,
+    int64_t topk,
+    int64_t hidden,
+    int64_t num_experts,
+    double eps) {
+  check_musa(expert_out, "expert_out");
+  check_musa(expert_ids, "expert_ids");
+  check_musa(route_weights, "route_weights");
+  check_musa(norm_scales, "norm_scales");
+  check_musa(normalized_scratch, "normalized_scratch");
+  check_musa(output, "output");
+  TORCH_CHECK(expert_out.scalar_type() == at::kFloat, "expert_out must be float32");
+  TORCH_CHECK(expert_ids.scalar_type() == at::kInt, "expert_ids must be int32");
+  TORCH_CHECK(route_weights.scalar_type() == at::kFloat,
+              "route_weights must be float32");
+  TORCH_CHECK(norm_scales.scalar_type() == at::kFloat,
+              "norm_scales must be float32");
+  TORCH_CHECK(normalized_scratch.scalar_type() == at::kFloat,
+              "normalized_scratch must be float32");
+  TORCH_CHECK(output.scalar_type() == at::kFloat, "output must be float32");
+  TORCH_CHECK(hidden == 8192, "route finalizer currently requires hidden=8192");
+  TORCH_CHECK(topk > 0 && topk <= 256, "topk out of range");
+  TORCH_CHECK(expert_out.dim() == 3, "expert_out must be [tokens, topk, hidden]");
+  const int64_t tokens = expert_out.size(0);
+  TORCH_CHECK(expert_out.size(1) == topk && expert_out.size(2) == hidden,
+              "expert_out shape mismatch");
+  TORCH_CHECK(expert_ids.numel() == tokens * topk, "expert_ids shape mismatch");
+  TORCH_CHECK(route_weights.numel() == tokens * topk,
+              "route_weights shape mismatch");
+  TORCH_CHECK(norm_scales.size(0) == num_experts &&
+                  norm_scales.size(1) == hidden,
+              "norm_scales shape mismatch");
+  TORCH_CHECK(normalized_scratch.numel() >= tokens * topk * hidden,
+              "normalized scratch too small");
+  TORCH_CHECK(output.numel() == tokens * hidden, "output shape mismatch");
+
+  musaStream_t stream = at::musa::getCurrentMUSAStream();
+  ergo_musa::route_rmsnorm_normalize_kernel
+      <<<tokens * topk, ergo_musa::kRouteThreads, 0, stream>>>(
+          expert_out.data_ptr<float>(), expert_ids.data_ptr<int32_t>(),
+          norm_scales.data_ptr<float>(), normalized_scratch.data_ptr<float>(),
+          static_cast<int>(tokens * topk), static_cast<int>(hidden),
+          static_cast<int>(num_experts), static_cast<float>(eps));
+  ergo_musa::route_weighted_sum_t_kernel<ergo_musa::kRouteSumThreads>
+      <<<tokens, ergo_musa::kRouteSumThreads, 0, stream>>>(
+          normalized_scratch.data_ptr<float>(), route_weights.data_ptr<float>(),
+          output.data_ptr<float>(), static_cast<int>(tokens),
+          static_cast<int>(topk), static_cast<int>(hidden));
+}
+
+void w4a8_grouped_m16_n64(
+    const at::Tensor& a_q,
+    const at::Tensor& a_scale,
+    const at::Tensor& packed_w,
+    const at::Tensor& w_scale,
+    const at::Tensor& expert_rows,
+    const at::Tensor& input_offsets,
+    const at::Tensor& output_offsets,
+    const at::Tensor& tasks,
+    at::Tensor output,
+    int64_t n,
+    int64_t k) {
+  check_musa(a_q, "a_q");
+  check_musa(a_scale, "a_scale");
+  check_musa(packed_w, "packed_w");
+  check_musa(w_scale, "w_scale");
+  check_musa(expert_rows, "expert_rows");
+  check_musa(input_offsets, "input_offsets");
+  check_musa(output_offsets, "output_offsets");
+  check_musa(tasks, "tasks");
+  check_musa(output, "output");
+  TORCH_CHECK(a_q.scalar_type() == at::kByte, "a_q must be uint8");
+  TORCH_CHECK(a_scale.scalar_type() == at::kFloat, "a_scale must be float32");
+  TORCH_CHECK(packed_w.scalar_type() == at::kByte, "packed_w must be uint8");
+  TORCH_CHECK(w_scale.scalar_type() == at::kFloat, "w_scale must be float32");
+  TORCH_CHECK(expert_rows.scalar_type() == at::kInt, "expert_rows must be int32");
+  TORCH_CHECK(input_offsets.scalar_type() == at::kInt,
+              "input_offsets must be int32");
+  TORCH_CHECK(output_offsets.scalar_type() == at::kInt,
+              "output_offsets must be int32");
+  TORCH_CHECK(tasks.scalar_type() == at::kInt, "tasks must be int32");
+  TORCH_CHECK(output.scalar_type() == at::kFloat, "output must be float32");
+  TORCH_CHECK(n % 64 == 0 && k % 32 == 0, "N must be 64-aligned, K 32-aligned");
+  TORCH_CHECK(packed_w.dim() == 3 && packed_w.size(1) == n &&
+                  packed_w.size(2) == k / 2,
+              "packed_w must be [experts, N, K/2]");
+  TORCH_CHECK(w_scale.dim() == 3 && w_scale.size(1) == n &&
+                  w_scale.size(2) == k / 32,
+              "w_scale must be [experts, N, K/32]");
+  TORCH_CHECK(tasks.dim() == 2 && tasks.size(1) == 3,
+              "tasks must be [num_tasks, 3]");
+  TORCH_CHECK(a_q.size(1) == k && a_scale.size(1) == k / 32,
+              "activation shape mismatch");
+
+  const int experts = static_cast<int>(packed_w.size(0));
+  const int num_tasks = static_cast<int>(tasks.size(0));
+  if (num_tasks == 0) return;
+  musaStream_t stream = at::musa::getCurrentMUSAStream();
+  k32::m16_n64::w4a8_grouped_m16_n64_kernel<<<num_tasks, 128, 0, stream>>>(
+      a_q.data_ptr<uint8_t>(), packed_w.data_ptr<uint8_t>(),
+      a_scale.data_ptr<float>(), w_scale.data_ptr<float>(),
+      output.data_ptr<float>(), expert_rows.data_ptr<int32_t>(),
+      input_offsets.data_ptr<int32_t>(), output_offsets.data_ptr<int32_t>(),
+      reinterpret_cast<const k32::grouped_contiguous::Task*>(
+          tasks.data_ptr<int32_t>()),
+      experts, static_cast<int>(n), static_cast<int>(k));
+}
+
+}  // namespace
+
+TORCH_LIBRARY(ergo_musa, m) {
+  m.def(
+      "relu2_mxfp8(Tensor up, Tensor(a!) activated, Tensor(b!) q, "
+      "Tensor(c!) scales, int rows, int intermediate) -> ()");
+  m.impl("relu2_mxfp8", torch::kMUSA, &relu2_mxfp8);
+  m.def(
+      "route_rmsnorm_weighted_sum(Tensor expert_out, Tensor expert_ids, "
+      "Tensor route_weights, Tensor norm_scales, "
+      "Tensor(a!) normalized_scratch, Tensor(b!) output, int topk, "
+      "int hidden, int num_experts, float eps) -> ()");
+  m.impl(
+      "route_rmsnorm_weighted_sum", torch::kMUSA,
+      &route_rmsnorm_weighted_sum);
+  m.def(
+      "w4a8_grouped_m16_n64(Tensor a_q, Tensor a_scale, Tensor packed_w, "
+      "Tensor w_scale, Tensor expert_rows, Tensor input_offsets, "
+      "Tensor output_offsets, Tensor tasks, Tensor(a!) output, int n, "
+      "int k) -> ()");
+  m.impl(
+      "w4a8_grouped_m16_n64", torch::kMUSA,
+      &w4a8_grouped_m16_n64);
+}
