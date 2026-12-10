@@ -38,7 +38,15 @@ def load_ergo_musa_ops() -> None:
 
 load_ergo_musa_ops()
 
+quant_mxfp8 = torch.ops.ergo_musa.quant_mxfp8
 relu2_mxfp8 = torch.ops.ergo_musa.relu2_mxfp8
 route_rmsnorm_weighted_sum = torch.ops.ergo_musa.route_rmsnorm_weighted_sum
+w4a8_grouped_m16_n64 = torch.ops.ergo_musa.w4a8_grouped_m16_n64
 
-__all__ = ["load_ergo_musa_ops", "relu2_mxfp8", "route_rmsnorm_weighted_sum"]
+__all__ = [
+    "load_ergo_musa_ops",
+    "quant_mxfp8",
+    "relu2_mxfp8",
+    "route_rmsnorm_weighted_sum",
+    "w4a8_grouped_m16_n64",
+]

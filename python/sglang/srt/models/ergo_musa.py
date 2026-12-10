@@ -45,6 +45,13 @@ def _bf16(value: torch.Tensor) -> torch.Tensor:
     return value.to(torch.bfloat16).float()
 
 
+def _ue8m0_to_float(raw: torch.Tensor) -> torch.Tensor:
+    return torch.ldexp(
+        torch.ones_like(raw, dtype=torch.float32),
+        raw.to(torch.int32) - 127,
+    )
+
+
 class ErgoRMSNorm(nn.Module):
     """FP32 RMSNorm with the checkpoint's FP32 scale."""
 
@@ -241,6 +248,18 @@ class ErgoRoutedExperts(nn.Module):
         self.hidden_size = config.hidden_size
         self.intermediate_size = config.moe_intermediate_size
         self.backend = backend
+        try:
+            from sglang.srt.runtime_context import get_parallel
+
+            parallel = get_parallel()
+            self.ep_size = int(getattr(parallel, "moe_ep_size", 1))
+            self.ep_rank = int(getattr(parallel, "moe_ep_rank", 0))
+        except Exception:
+            self.ep_size = 1
+            self.ep_rank = 0
+        self.local_expert_start = self.ep_rank * (
+            config.num_experts // max(1, self.ep_size)
+        )
         self.register_buffer(
             "up_proj", torch.empty(0, dtype=torch.uint8), persistent=True
         )
@@ -261,6 +280,12 @@ class ErgoRoutedExperts(nn.Module):
         self._reference_weights: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
     def prepare_experts(self) -> None:
+        if self.backend == "w4a8":
+            if self.up_proj_scale.dtype == torch.uint8:
+                self.up_proj_scale = _ue8m0_to_float(self.up_proj_scale)
+            if self.down_proj_scale.dtype == torch.uint8:
+                self.down_proj_scale = _ue8m0_to_float(self.down_proj_scale)
+            return
         if self.backend != "reference":
             return
         self._reference_weights = {}
@@ -307,11 +332,27 @@ class ErgoRoutedExperts(nn.Module):
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
     ) -> torch.Tensor:
-        if self.backend != "reference":
-            raise NotImplementedError(
-                "Ergo W4A8 expert forward is the production MUSA path; "
-                "use SGLANG_ERGO_EXPERT_BACKEND=reference only for tiny tests"
+        local_ids = topk_ids - self.local_expert_start
+        valid = (local_ids >= 0) & (local_ids < self.up_proj.shape[0])
+        local_ids = torch.where(
+            valid, local_ids, torch.full_like(local_ids, -1)
+        )
+        if self.backend == "w4a8":
+            from sglang.kernels.ergo_musa_layout import w4a8_expert_forward
+
+            return w4a8_expert_forward(
+                hidden_states,
+                local_ids,
+                topk_weights,
+                self.up_proj,
+                self.up_proj_scale,
+                self.down_proj,
+                self.down_proj_scale,
+                self.expert_norm_scale,
+                eps=1e-12,
             )
+        if self.backend != "reference":
+            raise ValueError(f"unknown Ergo expert backend: {self.backend}")
         tokens, hidden = hidden_states.shape
         output = torch.zeros(tokens, hidden, dtype=torch.float32,
                              device=hidden_states.device)
@@ -501,6 +542,13 @@ class ErgoForCausalLM(nn.Module):
             "expert_output_norm.scale": "expert_norm_scale",
         }
         if leaf in routed:
+            if leaf in ("up_proj", "up_proj_scale", "down_proj", "down_proj_scale",
+                        "expert_output_norm.scale"):
+                experts_per_rank = moe.experts.up_proj.shape[0] if moe.experts.up_proj.numel() else (
+                    tensor.shape[0] // max(1, moe.experts.ep_size)
+                )
+                start = moe.experts.ep_rank * experts_per_rank
+                tensor = tensor[start:start + experts_per_rank]
             buffer = getattr(moe.experts, routed[leaf])
             if buffer.numel() == 0:
                 setattr(moe.experts, routed[leaf], tensor)

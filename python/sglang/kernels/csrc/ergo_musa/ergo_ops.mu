@@ -6,6 +6,7 @@
 #include "torch_musa/csrc/core/MUSAStream.h"
 
 #include "relu2_mxfp8_k32.cuh"
+#include "quant_mxfp8_k32.cuh"
 #include "route_rmsnorm_weighted_sum.cuh"
 #include "w4a8_grouped_m16_n64.cuh"
 
@@ -14,6 +15,31 @@ namespace {
 void check_musa(const at::Tensor& tensor, const char* name) {
   TORCH_CHECK(tensor.is_musa(), name, " must be a MUSA tensor");
   TORCH_CHECK(tensor.is_contiguous(), name, " must be contiguous");
+}
+
+void quant_mxfp8(
+    const at::Tensor& input,
+    at::Tensor q,
+    at::Tensor scales,
+    int64_t rows,
+    int64_t width) {
+  check_musa(input, "input");
+  check_musa(q, "q");
+  check_musa(scales, "scales");
+  TORCH_CHECK(input.scalar_type() == at::kFloat, "input must be float32");
+  TORCH_CHECK(q.scalar_type() == at::kByte, "q must be uint8");
+  TORCH_CHECK(scales.scalar_type() == at::kFloat, "scales must be float32");
+  TORCH_CHECK(width % 32 == 0, "width must be divisible by 32");
+  TORCH_CHECK(input.numel() == rows * width, "input shape mismatch");
+  TORCH_CHECK(q.numel() == rows * width, "q shape mismatch");
+  TORCH_CHECK(scales.numel() == rows * (width / 32),
+              "scales shape mismatch");
+
+  musaStream_t stream = at::musa::getCurrentMUSAStream();
+  ergo_musa::quant_mxfp8(
+      input.data_ptr<float>(), q.data_ptr<uint8_t>(),
+      scales.data_ptr<float>(), static_cast<int>(rows),
+      static_cast<int>(width), stream);
 }
 
 void relu2_mxfp8(
@@ -165,6 +191,10 @@ void w4a8_grouped_m16_n64(
 }  // namespace
 
 TORCH_LIBRARY(ergo_musa, m) {
+  m.def(
+      "quant_mxfp8(Tensor input, Tensor(a!) q, Tensor(b!) scales, "
+      "int rows, int width) -> ()");
+  m.impl("quant_mxfp8", torch::kMUSA, &quant_mxfp8);
   m.def(
       "relu2_mxfp8(Tensor up, Tensor(a!) activated, Tensor(b!) q, "
       "Tensor(c!) scales, int rows, int intermediate) -> ()");
