@@ -234,6 +234,10 @@ class ErgoSharedExpert(nn.Module):
 
 def _dequant_mxfp4(packed: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     """Reference MXFP4 -> BF16 dequantization for tiny test configs only."""
+    squeeze = packed.ndim == 2
+    if squeeze:
+        packed = packed.unsqueeze(0)
+        scale = scale.unsqueeze(0)
     table = torch.tensor(
         [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
         + [-0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
@@ -251,7 +255,8 @@ def _dequant_mxfp4(packed: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
         scale.to(torch.int32) - 127,
     ).unsqueeze(-1)
     values = values.reshape(e, n, k // 32, 32) * block_scale
-    return values.reshape(e, n, k).to(torch.bfloat16)
+    values = values.reshape(e, n, k).to(torch.bfloat16)
+    return values.squeeze(0) if squeeze else values
 
 
 class ErgoRoutedExperts(nn.Module):
