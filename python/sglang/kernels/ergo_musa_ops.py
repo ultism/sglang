@@ -19,6 +19,12 @@ def _library_path() -> Path:
     override = os.environ.get("SGLANG_ERGO_MUSA_OPS_LIB")
     if override:
         return Path(override)
+    # Keep the extension's full CPython ABI filename. A plain
+    # ``ergo_musa_ops.so`` collides with this Python module's import name and
+    # is treated as a Python extension module (requiring PyInit_*).
+    candidates = sorted(Path(__file__).parent.glob("sglang_ergo_musa_ops*.so"))
+    if candidates:
+        return candidates[-1]
     return Path(__file__).with_name("ergo_musa_ops.so")
 
 
