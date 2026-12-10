@@ -62,6 +62,7 @@ from sglang.srt.utils import (
     is_flashinfer_available,
     is_gfx95_supported,
     is_hip,
+    is_musa,
     is_sail,
     is_xpu,
     round_up,
@@ -326,7 +327,8 @@ class Mxfp4Config(QuantizationConfig):
 
     @classmethod
     def get_min_capability(cls) -> int:
-        return 80
+        # MUSA reports capability 3.1; the CUDA sm_80 gate does not apply.
+        return 31 if is_musa() else 80
 
     @classmethod
     def get_name(cls) -> str:
