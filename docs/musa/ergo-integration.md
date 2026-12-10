@@ -23,6 +23,12 @@
   （FP4 字节不变，UE8M0 scale 精确转 FP32）。已在 136 上对
   experts 0-3、全部 63 层验证：FP4 字节一致、scale 逐位一致、无
   0xFF NaN scale；样本输出在 `/tmp/opencode/ergo_sample`。
+- 模型加载与残差语义已按真实 checkpoint 对齐：
+  - QKV 按 q/k/v 分片加载，`gate_kernel` 与 shared expert 权重转置；
+  - `expert_output_norm.scale` 全量复制、使用时按 EP rank 取本地段；
+  - attention/FFN 分支都先过 `post_*_norm` 再进 ErgoResidual；
+  - residual 系数用上游数值稳定公式；
+  - CPU stub 测试覆盖全部官方权重名、转置/EP 形状和 block 归一化顺序。
 - 融合算子在独立仓库 `zizhou-kernel-musa` 的
   `feat/ergo-fused-kernels` 分支：非门控 ReLU²+MXFP8 量化、路由
   RMSNorm+加权归并；136/137 正确性与 decode 形状（1–128）通过，
@@ -39,9 +45,11 @@
    - `ergo_musa_layout.py` 已改成全设备侧布局与任务构造，**无 host
      同步**；整条 W4A8 专家路径已通过独立参考对拍（max_abs 1 BF16 ULP）
      和 MUSA Graph 捕获/重放 10 次逐位一致。
-   - 待办：把 `ErgoRoutedExperts(backend="w4a8")` 接到这条路径（已接
-     代码），按 EP rank 组织本地专家权重；与 MUSA DeepEP 的
-     dispatch/combine 对接；按 prefill 大 T 评估固定任务网格的开销。
+   - `ErgoRoutedExperts(backend="w4a8")` 已接代码，按 EP rank 取本地专家
+     权重与 norm scale。当前 EP>1 走 correctness-first all-reduce：
+     每 rank 对全部 token 算本地专家后归并，保证语义正确；后续再替换为
+     MUSA DeepEP dispatch/combine。待办：按 prefill 大 T 评估固定任务网格
+     的开销。
 2. **注意力后端**：Ergo 是 GQA + 混合 SWA/全局，不是 MLA/DSA。
    需要在原生 MUSA FA 后端上验证 `RadixAttention` 的 hybrid layer
    配置与 KV pool；QK-norm/RoPE 先走通用路径，FP8 KV 可后置。

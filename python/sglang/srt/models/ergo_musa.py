@@ -65,6 +65,18 @@ class ErgoRMSNorm(nn.Module):
         return x.float() * torch.rsqrt(variance + self.eps) * self.weight
 
 
+class ErgoNormScale(nn.Module):
+    """Checkpoint norm scale stored as ``.scale`` (expert/shared norms)."""
+
+    def __init__(self, shape: tuple[int, ...], eps: float) -> None:
+        super().__init__()
+        self.scale = nn.Parameter(torch.empty(shape, dtype=torch.float32))
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.rms_norm(x.float(), self.scale.shape, self.scale, self.eps)
+
+
 class ErgoResidual(nn.Module):
     """Learned variance-preserving branch/residual blend (FP32)."""
 
@@ -79,9 +91,15 @@ class ErgoResidual(nn.Module):
         )
 
     def refresh_coefficients(self) -> None:
-        sigmoid = torch.sigmoid(self.scale.data)
+        scale = self.scale.data
+        sigmoid = torch.sigmoid(scale)
         self.branch_coefficient.copy_(sigmoid)
-        self.residual_coefficient.copy_(torch.sqrt(1.0 - sigmoid * sigmoid))
+        # Avoid cancellation for large positive scales (matches upstream).
+        high = sigmoid * torch.sqrt(2.0 * torch.exp(-scale) + torch.exp(-2.0 * scale))
+        residual = torch.where(
+            scale < 1.0, torch.sqrt(1.0 - sigmoid * sigmoid), high
+        )
+        self.residual_coefficient.copy_(residual)
 
     def forward(self, branch: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
         return (
@@ -272,10 +290,8 @@ class ErgoRoutedExperts(nn.Module):
         self.register_buffer(
             "down_proj_scale", torch.empty(0, dtype=torch.uint8), persistent=True
         )
-        self.register_buffer(
-            "expert_norm_scale",
-            torch.empty(config.num_experts, config.hidden_size, dtype=torch.float32),
-            persistent=True,
+        self.expert_output_norm = ErgoNormScale(
+            (config.num_experts, config.hidden_size), config.rms_norm_eps
         )
         self._reference_weights: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
@@ -312,8 +328,10 @@ class ErgoRoutedExperts(nn.Module):
         self.up_proj_scale = up_scale
         self.down_proj = down_proj
         self.down_proj_scale = down_scale
-        self.expert_norm_scale = norm_scale
-        if self.backend == "reference":
+        self.expert_output_norm.scale = nn.Parameter(norm_scale)
+        if self.backend == "w4a8":
+            self.prepare_experts()
+        elif self.backend == "reference":
             self._reference_weights = {}
             for local_expert in range(up_proj.shape[0]):
                 w13 = _dequant_mxfp4(
@@ -337,6 +355,10 @@ class ErgoRoutedExperts(nn.Module):
         local_ids = torch.where(
             valid, local_ids, torch.full_like(local_ids, -1)
         )
+        local_count = self.up_proj.shape[0]
+        local_norm_scale = self.expert_output_norm.scale[
+            self.local_expert_start:self.local_expert_start + local_count
+        ]
         if self.backend == "w4a8":
             from sglang.kernels.ergo_musa_layout import w4a8_expert_forward
 
@@ -348,7 +370,7 @@ class ErgoRoutedExperts(nn.Module):
                 self.up_proj_scale,
                 self.down_proj,
                 self.down_proj_scale,
-                self.expert_norm_scale,
+                local_norm_scale,
                 eps=1e-12,
             )
         if self.backend != "reference":
@@ -358,13 +380,13 @@ class ErgoRoutedExperts(nn.Module):
                              device=hidden_states.device)
         for token in range(tokens):
             for slot in range(topk_ids.shape[1]):
-                expert = int(topk_ids[token, slot])
-                if expert < 0 or expert >= self.up_proj.shape[0]:
+                expert = int(local_ids[token, slot])
+                if expert < 0 or expert >= local_count:
                     continue
                 w13, w2 = self._reference_weights[expert]
                 up = torch.relu(hidden_states[token].float() @ w13.t())
                 down = (up * up) @ w2.t()
-                scale = self.expert_norm_scale[expert].float()
+                scale = local_norm_scale[expert].float()
                 normed = down * torch.rsqrt(
                     down.pow(2).mean() + 1e-12
                 ) * scale
@@ -395,8 +417,8 @@ class ErgoMoE(nn.Module):
             config, os.environ.get("SGLANG_ERGO_EXPERT_BACKEND", "w4a8")
         )
         self.shared_expert = ErgoSharedExpert(config, add_prefix("shared", prefix))
-        self.shared_expert_output_norm = ErgoRMSNorm(
-            config.hidden_size, config.rms_norm_eps
+        self.shared_expert_output_norm = ErgoNormScale(
+            (config.hidden_size,), config.rms_norm_eps
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -405,6 +427,13 @@ class ErgoMoE(nn.Module):
         )
         topk = self.topk_router(hidden_states, logits)
         routed = self.experts(hidden_states, topk.topk_ids, topk.topk_weights)
+        if self.experts.ep_size > 1:
+            # Correctness-first EP path: every rank evaluates its local experts
+            # for all tokens, then sum the partial routed outputs. DeepEP
+            # dispatch/combine can replace this once it is wired.
+            from sglang.srt.runtime_context import get_parallel
+
+            routed = get_parallel().moe_ep_group.all_reduce(routed)
         shared = self.shared_expert_output_norm(self.shared_expert(hidden_states))
         return _bf16(shared + routed)
 
@@ -430,10 +459,12 @@ class ErgoBlock(nn.Module):
 
     def forward(self, residual, attention_input, positions, forward_batch, next_norm):
         attention_output = self.attention(attention_input, positions, forward_batch)
-        residual = self.post_attention_residual(attention_output, residual)
+        attention_branch = self.post_attention_norm(attention_output)
+        residual = self.post_attention_residual(attention_branch, residual)
         ffn_input = self.ffn_norm(residual).to(attention_input.dtype)
         ffn_output = self.feed_forward(ffn_input)
-        residual = self.post_ffn_residual(ffn_output, residual)
+        ffn_branch = self.post_ffn_norm(ffn_output)
+        residual = self.post_ffn_residual(ffn_branch, residual)
         return residual, next_norm(residual).to(attention_input.dtype)
 
 
@@ -494,9 +525,16 @@ class ErgoForCausalLM(nn.Module):
         hidden = self.model(input_ids, positions, forward_batch, input_embeds)
         return self.logits_processor(input_ids, hidden, self.lm_head, forward_batch)
 
+    def get_input_embeddings(self) -> nn.Module:
+        return self.model.tok_embeddings
+
+    def get_embed_and_head(self) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.model.tok_embeddings.weight, self.lm_head.weight
+
+    def get_attention_sliding_window_size(self) -> int:
+        return self.config.local_attention_window - 1
+
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> None:
-        params = dict(self.named_parameters())
-        buffers = dict(self.named_buffers())
         for name, tensor in weights:
             name = name.removeprefix("model.")
             if name.startswith("layers.") and ".feed_forward." in name:
@@ -507,18 +545,48 @@ class ErgoForCausalLM(nn.Module):
                 "norm.weight": "model.norm.weight",
                 "output.weight": "lm_head.weight",
             }.get(name, "model." + name)
-            target = params.get(target_name)
-            if target is None:
-                target = buffers.get(target_name)
-            if target is None:
-                raise KeyError(f"unmapped Ergo weight: {name} -> {target_name}")
-            loader = getattr(target, "weight_loader", default_weight_loader)
-            loader(target, tensor)
+            if target_name.endswith(".wqkv.weight"):
+                module = self.get_submodule(target_name[: -len(".weight")])
+                self._load_qkv_weight(module, tensor)
+                continue
+            self._load_module_or_param(target_name, tensor)
         for module in self.modules():
             if isinstance(module, ErgoResidual):
                 module.refresh_coefficients()
             elif isinstance(module, ErgoRoutedExperts):
                 module.prepare_experts()
+
+    @staticmethod
+    def _load_qkv_weight(module: nn.Module, tensor: torch.Tensor) -> None:
+        head_dim = module.head_size
+        q_size = module.total_num_heads * head_dim
+        kv_size = module.total_num_kv_heads * head_dim
+        for shard_id, shard in zip(
+            ("q", "k", "v"), tensor.split([q_size, kv_size, kv_size], dim=0)
+        ):
+            module.weight_loader(module.weight, shard, shard_id)
+
+    def _load_module_or_param(self, target_name: str, tensor: torch.Tensor) -> None:
+        if target_name.endswith(".weight"):
+            module = self.get_submodule(target_name[: -len(".weight")])
+            loader = getattr(module, "weight_loader", None)
+            if loader is not None:
+                loader(module.weight, tensor)
+            else:
+                default_weight_loader(module.weight, tensor)
+            return
+        params = dict(self.named_parameters())
+        buffers = dict(self.named_buffers())
+        target = params.get(target_name)
+        if target is None:
+            target = buffers.get(target_name)
+        if target is None:
+            raise KeyError(f"unmapped Ergo weight: {target_name}")
+        if target.shape != tensor.shape:
+            raise ValueError(
+                f"Ergo {target_name}: {tuple(tensor.shape)} != {tuple(target.shape)}"
+            )
+        target.data.copy_(tensor)
 
     def _load_moe_weight(self, name: str, tensor: torch.Tensor) -> None:
         # names: layers.N.feed_forward.<leaf> (official, no `model.` prefix)
@@ -527,52 +595,42 @@ class ErgoForCausalLM(nn.Module):
         leaf = ".".join(parts[3:])
         block = self.model.layers[layer_id]
         if isinstance(block.feed_forward, ErgoDense):
-            target_name = f"model.layers.{layer_id}.feed_forward.{leaf}"
-            params = dict(self.named_parameters())
-            target = params[target_name]
-            loader = getattr(target, "weight_loader", default_weight_loader)
-            loader(target, tensor)
+            self._load_module_or_param(
+                f"model.layers.{layer_id}.feed_forward.{leaf}", tensor
+            )
             return
         moe = block.feed_forward
-        routed = {
-            "up_proj": "up_proj",
-            "up_proj_scale": "up_proj_scale",
-            "down_proj": "down_proj",
-            "down_proj_scale": "down_proj_scale",
-            "expert_output_norm.scale": "expert_norm_scale",
-        }
-        if leaf in routed:
-            if leaf in ("up_proj", "up_proj_scale", "down_proj", "down_proj_scale",
-                        "expert_output_norm.scale"):
-                experts_per_rank = moe.experts.up_proj.shape[0] if moe.experts.up_proj.numel() else (
-                    tensor.shape[0] // max(1, moe.experts.ep_size)
-                )
-                start = moe.experts.ep_rank * experts_per_rank
-                tensor = tensor[start:start + experts_per_rank]
-            buffer = getattr(moe.experts, routed[leaf])
+        if leaf in ("up_proj", "up_proj_scale", "down_proj", "down_proj_scale"):
+            experts_per_rank = (
+                moe.experts.up_proj.shape[0]
+                if moe.experts.up_proj.numel()
+                else tensor.shape[0] // max(1, moe.experts.ep_size)
+            )
+            start = moe.experts.ep_rank * experts_per_rank
+            tensor = tensor[start:start + experts_per_rank]
+            buffer = getattr(moe.experts, leaf)
             if buffer.numel() == 0:
-                setattr(moe.experts, routed[leaf], tensor)
-            else:
-                buffer.copy_(tensor)
+                buffer = torch.empty_like(tensor, device=moe.gate_kernel.device)
+                setattr(moe.experts, leaf, buffer)
+            buffer.copy_(tensor)
+            return
+        if leaf == "expert_output_norm.scale":
+            # Replicated on every EP rank; local experts are selected at use.
+            moe.experts.expert_output_norm.scale.data.copy_(tensor)
             return
         if leaf == "gate_kernel":
-            moe.gate_kernel.data.copy_(tensor)
+            moe.gate_kernel.data.copy_(tensor.t().to(torch.bfloat16))
             return
         if leaf == "router_bias":
             moe.router_bias.data.copy_(tensor)
             return
         if leaf in ("shared_up_proj", "shared_down_proj"):
             short = leaf[len("shared_"):]
-            target_name = (
-                f"model.layers.{layer_id}.feed_forward.shared_expert.{short}"
-            )
-            params = dict(self.named_parameters())
-            target = params[target_name]
-            loader = getattr(target, "weight_loader", default_weight_loader)
-            loader(target, tensor)
+            module = getattr(moe.shared_expert, short)
+            module.weight_loader(module.weight, tensor.t())
             return
         if leaf == "shared_expert_output_norm.scale":
-            moe.shared_expert_output_norm.weight.data.copy_(tensor)
+            moe.shared_expert_output_norm.scale.data.copy_(tensor)
             return
         raise KeyError(f"unmapped MoE weight: {name}")
 
