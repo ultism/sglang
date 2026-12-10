@@ -91,7 +91,7 @@ def build_route_layout(
     return layout
 
 
-def w4a8_expert_forward(
+def _w4a8_expert_forward_chunk(
     hidden_states: torch.Tensor,
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
@@ -200,6 +200,55 @@ def w4a8_expert_forward(
         topk,
         hidden,
         num_local_experts,
-        1e-12,
+        eps,
     )
+    return output
+
+def w4a8_expert_forward(
+    hidden_states: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    up_proj: torch.Tensor,
+    up_scale: torch.Tensor,
+    down_proj: torch.Tensor,
+    down_scale: torch.Tensor,
+    expert_norm_scale: torch.Tensor,
+    *,
+    eps: float,
+    layout: dict[str, object] | None = None,
+    max_tokens_per_chunk: int = 512,
+) -> torch.Tensor:
+    """Routed-expert W4A8 forward, chunked to bound prefill workspace.
+
+    Each chunk is independent, so the same code serves decode (one chunk) and
+    prefill (many chunks). A fixed chunk size keeps the sequence graph-capture
+    safe for a fixed token count.
+    """
+    tokens = hidden_states.shape[0]
+    if tokens <= max_tokens_per_chunk:
+        return _w4a8_expert_forward_chunk(
+            hidden_states, topk_ids, topk_weights, up_proj, up_scale,
+            down_proj, down_scale, expert_norm_scale, eps=eps, layout=layout,
+        )
+    if layout is not None:
+        raise ValueError("a precomputed full layout cannot be used with chunking")
+    output = torch.empty(
+        tokens, hidden_states.shape[-1], dtype=torch.float32,
+        device=hidden_states.device,
+    )
+    for start in range(0, tokens, max_tokens_per_chunk):
+        end = min(start + max_tokens_per_chunk, tokens)
+        output[start:end].copy_(
+            _w4a8_expert_forward_chunk(
+                hidden_states[start:end],
+                topk_ids[start:end],
+                topk_weights[start:end],
+                up_proj,
+                up_scale,
+                down_proj,
+                down_scale,
+                expert_norm_scale,
+                eps=eps,
+            )
+        )
     return output

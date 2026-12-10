@@ -44,7 +44,8 @@
      `route_layout` / `build_tasks` / `scatter_rows` / `gather_routes`。
    - `ergo_musa_layout.py` 已改成全设备侧布局与任务构造，**无 host
      同步**；整条 W4A8 专家路径已通过独立参考对拍（max_abs 1 BF16 ULP）
-     和 MUSA Graph 捕获/重放 10 次逐位一致。
+     和 MUSA Graph 捕获/重放 10 次逐位一致。prefill 按 512 token 分块
+     限制工作区，分块前后逐位一致，分块 Graph 重放也逐位一致。
    - `ErgoRoutedExperts(backend="w4a8")` 已接代码，按 EP rank 取本地专家
      权重与 norm scale。当前 EP>1 走 correctness-first all-reduce：
      每 rank 对全部 token 算本地专家后归并，保证语义正确；后续再替换为
