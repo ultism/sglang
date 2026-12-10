@@ -71,6 +71,11 @@
   Jenkins job `sglang-musa-main-image`（`vnet-cpu-135`）复用 BuildKit
   的 apt/pip 缓存和独立 layer cache；旧的 H3 layer cache 只读复用，
   不覆盖。
+- 已构建镜像：
+  `172.31.0.140:8080/library/sglang-musa:main-507aad966b38-musa52-py312-torch2.13`
+  （digest `sha256:2302debef68fa528af7f33018e8fe4bb28bb9b29e57ba4ffacd71cdd7d241163`）。
+  136 上已验证：`ErgoConfig` 真实配置加载、`ErgoForCausalLM` 注册、
+  torch 原生算子库加载、W4A8 模型封装与直接调用逐位一致。
 - 本仓库是最新上游 main；运行时需要与其匹配的 `sgl_kernel`。
   现有 GLM 镜像自带的 `sgl_kernel` 与之不完全匹配，导入全模型前需要
   在新容器里装齐依赖，不能拿 GLM 补丁环境直接当验证环境。
