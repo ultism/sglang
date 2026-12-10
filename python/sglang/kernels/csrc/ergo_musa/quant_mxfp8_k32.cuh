@@ -27,7 +27,8 @@ __global__ void quant_mxfp8_k32_kernel(
     uint8_t* q,
     float* scales,
     int rows,
-    int width) {
+    int width,
+    const int* total_rows = nullptr) {
   __shared__ float values[kActivationGroup];
   __shared__ float shared_scale;
   const int groups = width / kActivationGroup;
@@ -35,6 +36,7 @@ __global__ void quant_mxfp8_k32_kernel(
   const int group = blockIdx.x % groups;
   const int column = group * kActivationGroup + threadIdx.x;
   if (row >= rows || threadIdx.x >= kActivationGroup) return;
+  if (total_rows != nullptr && row >= *total_rows) return;
 
   const float value = quant_round_bf16(input[row * width + column]);
   values[threadIdx.x] = value;
@@ -60,10 +62,11 @@ inline void quant_mxfp8(
     float* scales,
     int rows,
     int width,
-    musaStream_t stream = 0) {
+    musaStream_t stream = 0,
+    const int* total_rows = nullptr) {
   const int groups = width / kActivationGroup;
   quant_mxfp8_k32_kernel<<<rows * groups, kActivationGroup, 0, stream>>>(
-      input, q, scales, rows, width);
+      input, q, scales, rows, width, total_rows);
 }
 
 }  // namespace ergo_musa

@@ -45,7 +45,8 @@ __global__ void relu2_mxfp8_k32_kernel(
     uint8_t* q,
     float* scales,
     int rows,
-    int intermediate) {
+    int intermediate,
+    const int* total_rows = nullptr) {
   __shared__ float values[kActivationGroup];
   __shared__ float shared_scale;
   const int groups = intermediate / kActivationGroup;
@@ -53,6 +54,7 @@ __global__ void relu2_mxfp8_k32_kernel(
   const int group = blockIdx.x % groups;
   const int column = group * kActivationGroup + threadIdx.x;
   if (row >= rows || threadIdx.x >= kActivationGroup) return;
+  if (total_rows != nullptr && row >= *total_rows) return;
 
   const float value = ergo_relu2_bf16(up[row * intermediate + column]);
   values[threadIdx.x] = value;
@@ -81,10 +83,11 @@ inline void relu2_mxfp8_k32(
     float* scales,
     int rows,
     int intermediate,
-    musaStream_t stream = 0) {
+    musaStream_t stream = 0,
+    const int* total_rows = nullptr) {
   const int groups = intermediate / kActivationGroup;
   relu2_mxfp8_k32_kernel<<<rows * groups, kActivationGroup, 0, stream>>>(
-      up, activated_out, q, scales, rows, intermediate);
+      up, activated_out, q, scales, rows, intermediate, total_rows);
 }
 
 }  // namespace ergo_musa

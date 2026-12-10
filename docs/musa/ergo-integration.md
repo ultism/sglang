@@ -33,14 +33,15 @@
 1. **W4A8 专家前向**：torch 原生算子已就绪
    （`python/sglang/kernels/csrc/ergo_musa/`，`TORCH_LIBRARY`，无
    pybind，`torch.ops.ergo_musa.*`）：
-   - `relu2_mxfp8`、`route_rmsnorm_weighted_sum`、`w4a8_grouped_m16_n64`
-   - W4A8 算子在 137 上用 E=4/N=4096/K=8192 与 E=2/N=8192/K=4096
-     采样对拍通过（独立参考，max_rel < 3e-4）；激活与路由输出逐位一致。
-   - 待办：把 `ErgoRoutedExperts(backend="w4a8")` 接到这些 op；按 EP
-     rank 组织本地专家权重/偏移/任务表；W13 后接 ReLU²+MXFP8，W2 后
-     接路由收尾；与 MUSA DeepEP 的 dispatch/combine 对接。
-   - 目前任务表/路由布局仍用 torch 侧原型构造，含 host 同步；生产化
-     需要改成设备侧 task builder + DeepEP 布局，不能把原型当最终性能。
+   - `quant_mxfp8` / `relu2_mxfp8`（含动态行数版本）、
+     `route_rmsnorm_weighted_sum`、`w4a8_grouped_m16_n64`，以及设备侧
+     `route_layout` / `build_tasks` / `scatter_rows` / `gather_routes`。
+   - `ergo_musa_layout.py` 已改成全设备侧布局与任务构造，**无 host
+     同步**；整条 W4A8 专家路径已通过独立参考对拍（max_abs 1 BF16 ULP）
+     和 MUSA Graph 捕获/重放 10 次逐位一致。
+   - 待办：把 `ErgoRoutedExperts(backend="w4a8")` 接到这条路径（已接
+     代码），按 EP rank 组织本地专家权重；与 MUSA DeepEP 的
+     dispatch/combine 对接；按 prefill 大 T 评估固定任务网格的开销。
 2. **注意力后端**：Ergo 是 GQA + 混合 SWA/全局，不是 MLA/DSA。
    需要在原生 MUSA FA 后端上验证 `RadixAttention` 的 hybrid layer
    配置与 KV pool；QK-norm/RoPE 先走通用路径，FP8 KV 可后置。

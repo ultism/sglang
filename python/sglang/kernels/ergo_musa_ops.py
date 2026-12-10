@@ -39,14 +39,26 @@ def load_ergo_musa_ops() -> None:
 load_ergo_musa_ops()
 
 quant_mxfp8 = torch.ops.ergo_musa.quant_mxfp8
+quant_mxfp8_dynamic = torch.ops.ergo_musa.quant_mxfp8_dynamic
 relu2_mxfp8 = torch.ops.ergo_musa.relu2_mxfp8
+relu2_mxfp8_dynamic = torch.ops.ergo_musa.relu2_mxfp8_dynamic
+route_layout = torch.ops.ergo_musa.route_layout
+build_tasks = torch.ops.ergo_musa.build_tasks
+scatter_rows = torch.ops.ergo_musa.scatter_rows
+gather_routes = torch.ops.ergo_musa.gather_routes
 route_rmsnorm_weighted_sum = torch.ops.ergo_musa.route_rmsnorm_weighted_sum
 w4a8_grouped_m16_n64 = torch.ops.ergo_musa.w4a8_grouped_m16_n64
 
 __all__ = [
     "load_ergo_musa_ops",
     "quant_mxfp8",
+    "quant_mxfp8_dynamic",
     "relu2_mxfp8",
+    "relu2_mxfp8_dynamic",
+    "route_layout",
+    "build_tasks",
+    "scatter_rows",
+    "gather_routes",
     "route_rmsnorm_weighted_sum",
     "w4a8_grouped_m16_n64",
 ]

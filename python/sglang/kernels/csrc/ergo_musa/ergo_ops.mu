@@ -7,6 +7,7 @@
 
 #include "relu2_mxfp8_k32.cuh"
 #include "quant_mxfp8_k32.cuh"
+#include "layout_ops.cuh"
 #include "route_rmsnorm_weighted_sum.cuh"
 #include "w4a8_grouped_m16_n64.cuh"
 
@@ -72,6 +73,187 @@ void relu2_mxfp8(
       up.data_ptr<float>(), activated.data_ptr<float>(),
       q.data_ptr<uint8_t>(), scales.data_ptr<float>(),
       static_cast<int>(rows), static_cast<int>(intermediate));
+}
+
+void quant_mxfp8_dynamic(
+    const at::Tensor& input,
+    at::Tensor q,
+    at::Tensor scales,
+    const at::Tensor& total_rows,
+    int64_t max_rows,
+    int64_t width) {
+  check_musa(input, "input");
+  check_musa(q, "q");
+  check_musa(scales, "scales");
+  check_musa(total_rows, "total_rows");
+  TORCH_CHECK(input.scalar_type() == at::kFloat, "input must be float32");
+  TORCH_CHECK(q.scalar_type() == at::kByte, "q must be uint8");
+  TORCH_CHECK(scales.scalar_type() == at::kFloat, "scales must be float32");
+  TORCH_CHECK(total_rows.scalar_type() == at::kInt,
+              "total_rows must be int32");
+  TORCH_CHECK(width % 32 == 0, "width must be divisible by 32");
+  TORCH_CHECK(input.numel() == max_rows * width, "input shape mismatch");
+  TORCH_CHECK(q.numel() == max_rows * width, "q shape mismatch");
+  TORCH_CHECK(scales.numel() == max_rows * (width / 32),
+              "scales shape mismatch");
+  TORCH_CHECK(total_rows.numel() == 1, "total_rows must have one element");
+
+  musaStream_t stream = at::musa::getCurrentMUSAStream();
+  ergo_musa::quant_mxfp8(
+      input.data_ptr<float>(), q.data_ptr<uint8_t>(),
+      scales.data_ptr<float>(), static_cast<int>(max_rows),
+      static_cast<int>(width), stream, total_rows.data_ptr<int32_t>());
+}
+
+void relu2_mxfp8_dynamic(
+    const at::Tensor& up,
+    at::Tensor activated,
+    at::Tensor q,
+    at::Tensor scales,
+    const at::Tensor& total_rows,
+    int64_t max_rows,
+    int64_t intermediate) {
+  check_musa(up, "up");
+  check_musa(activated, "activated");
+  check_musa(q, "q");
+  check_musa(scales, "scales");
+  check_musa(total_rows, "total_rows");
+  TORCH_CHECK(up.scalar_type() == at::kFloat, "up must be float32");
+  TORCH_CHECK(activated.scalar_type() == at::kFloat,
+              "activated must be float32");
+  TORCH_CHECK(q.scalar_type() == at::kByte, "q must be uint8");
+  TORCH_CHECK(scales.scalar_type() == at::kFloat, "scales must be float32");
+  TORCH_CHECK(total_rows.scalar_type() == at::kInt,
+              "total_rows must be int32");
+  TORCH_CHECK(intermediate % 32 == 0, "intermediate must be divisible by 32");
+  TORCH_CHECK(up.numel() == max_rows * intermediate, "up shape mismatch");
+  TORCH_CHECK(activated.numel() == max_rows * intermediate,
+              "activated shape mismatch");
+  TORCH_CHECK(q.numel() == max_rows * intermediate, "q shape mismatch");
+  TORCH_CHECK(scales.numel() == max_rows * (intermediate / 32),
+              "scales shape mismatch");
+  TORCH_CHECK(total_rows.numel() == 1, "total_rows must have one element");
+
+  musaStream_t stream = at::musa::getCurrentMUSAStream();
+  ergo_musa::relu2_mxfp8_k32(
+      up.data_ptr<float>(), activated.data_ptr<float>(),
+      q.data_ptr<uint8_t>(), scales.data_ptr<float>(),
+      static_cast<int>(max_rows), static_cast<int>(intermediate), stream,
+      total_rows.data_ptr<int32_t>());
+}
+
+void route_layout(
+    const at::Tensor& topk_ids,
+    int64_t num_experts,
+    int64_t max_m_tiles,
+    int64_t n_tiles,
+    at::Tensor counts,
+    at::Tensor padded,
+    at::Tensor input_offsets,
+    at::Tensor output_offsets,
+    at::Tensor route_rows,
+    at::Tensor tasks,
+    at::Tensor total_padded,
+    at::Tensor route_counter) {
+  check_musa(topk_ids, "topk_ids");
+  check_musa(counts, "counts");
+  check_musa(padded, "padded");
+  check_musa(input_offsets, "input_offsets");
+  check_musa(output_offsets, "output_offsets");
+  check_musa(route_rows, "route_rows");
+  check_musa(tasks, "tasks");
+  check_musa(total_padded, "total_padded");
+  check_musa(route_counter, "route_counter");
+  TORCH_CHECK(topk_ids.scalar_type() == at::kInt, "topk_ids must be int32");
+  TORCH_CHECK(counts.scalar_type() == at::kInt, "counts must be int32");
+  TORCH_CHECK(topk_ids.dim() == 2, "topk_ids must be [tokens, topk]");
+  const int tokens = static_cast<int>(topk_ids.size(0));
+  const int topk = static_cast<int>(topk_ids.size(1));
+  TORCH_CHECK(counts.numel() == num_experts, "counts shape mismatch");
+  TORCH_CHECK(padded.numel() == num_experts, "padded shape mismatch");
+  TORCH_CHECK(input_offsets.numel() == num_experts,
+              "input_offsets shape mismatch");
+  TORCH_CHECK(output_offsets.numel() == num_experts,
+              "output_offsets shape mismatch");
+  TORCH_CHECK(route_rows.numel() == tokens * topk, "route_rows shape mismatch");
+  TORCH_CHECK(tasks.numel() == num_experts * max_m_tiles * n_tiles * 3,
+              "tasks shape mismatch");
+  TORCH_CHECK(total_padded.numel() == 1, "total_padded shape mismatch");
+  TORCH_CHECK(route_counter.numel() == num_experts,
+              "route_counter shape mismatch");
+
+  musaStream_t stream = at::musa::getCurrentMUSAStream();
+  ergo_musa::route_layout_launch(
+      topk_ids.data_ptr<int32_t>(), tokens, topk,
+      static_cast<int>(num_experts), static_cast<int>(max_m_tiles),
+      static_cast<int>(n_tiles), counts.data_ptr<int32_t>(),
+      padded.data_ptr<int32_t>(), input_offsets.data_ptr<int32_t>(),
+      output_offsets.data_ptr<int32_t>(), route_rows.data_ptr<int32_t>(),
+      tasks.data_ptr<int32_t>(), total_padded.data_ptr<int32_t>(),
+      route_counter.data_ptr<int32_t>(), stream);
+}
+
+void build_tasks(
+    const at::Tensor& counts,
+    int64_t num_experts,
+    int64_t max_m_tiles,
+    int64_t n_tiles,
+    at::Tensor tasks) {
+  check_musa(counts, "counts");
+  check_musa(tasks, "tasks");
+  TORCH_CHECK(counts.scalar_type() == at::kInt, "counts must be int32");
+  TORCH_CHECK(tasks.scalar_type() == at::kInt, "tasks must be int32");
+  TORCH_CHECK(tasks.numel() == num_experts * max_m_tiles * n_tiles * 3,
+              "tasks shape mismatch");
+  musaStream_t stream = at::musa::getCurrentMUSAStream();
+  ergo_musa::build_tasks_launch(
+      counts.data_ptr<int32_t>(), static_cast<int>(num_experts),
+      static_cast<int>(max_m_tiles), static_cast<int>(n_tiles),
+      tasks.data_ptr<int32_t>(), stream);
+}
+
+void scatter_rows(
+    const at::Tensor& hidden,
+    const at::Tensor& topk_ids,
+    const at::Tensor& route_rows,
+    const at::Tensor& output_offsets,
+    at::Tensor output,
+    int64_t topk,
+    int64_t hidden_size) {
+  check_musa(hidden, "hidden");
+  check_musa(topk_ids, "topk_ids");
+  check_musa(route_rows, "route_rows");
+  check_musa(output_offsets, "output_offsets");
+  check_musa(output, "output");
+  const int tokens = static_cast<int>(topk_ids.size(0));
+  musaStream_t stream = at::musa::getCurrentMUSAStream();
+  ergo_musa::scatter_rows_launch(
+      hidden.data_ptr<float>(), topk_ids.data_ptr<int32_t>(),
+      route_rows.data_ptr<int32_t>(), output_offsets.data_ptr<int32_t>(),
+      output.data_ptr<float>(), tokens * static_cast<int>(topk),
+      static_cast<int>(topk), static_cast<int>(hidden_size), stream);
+}
+
+void gather_routes(
+    const at::Tensor& expert_output,
+    const at::Tensor& topk_ids,
+    const at::Tensor& route_rows,
+    const at::Tensor& output_offsets,
+    at::Tensor route_output,
+    int64_t topk,
+    int64_t hidden_size) {
+  check_musa(expert_output, "expert_output");
+  check_musa(topk_ids, "topk_ids");
+  check_musa(route_rows, "route_rows");
+  check_musa(output_offsets, "output_offsets");
+  check_musa(route_output, "route_output");
+  const int tokens = static_cast<int>(topk_ids.size(0));
+  musaStream_t stream = at::musa::getCurrentMUSAStream();
+  ergo_musa::gather_routes_launch(
+      expert_output.data_ptr<float>(), topk_ids.data_ptr<int32_t>(),
+      route_rows.data_ptr<int32_t>(), output_offsets.data_ptr<int32_t>(),
+      route_output.data_ptr<float>(), tokens * static_cast<int>(topk),
+      static_cast<int>(topk), static_cast<int>(hidden_size), stream);
 }
 
 void route_rmsnorm_weighted_sum(
@@ -195,6 +377,35 @@ TORCH_LIBRARY(ergo_musa, m) {
       "quant_mxfp8(Tensor input, Tensor(a!) q, Tensor(b!) scales, "
       "int rows, int width) -> ()");
   m.impl("quant_mxfp8", torch::kMUSA, &quant_mxfp8);
+  m.def(
+      "quant_mxfp8_dynamic(Tensor input, Tensor(a!) q, Tensor(b!) scales, "
+      "Tensor total_rows, int max_rows, int width) -> ()");
+  m.impl("quant_mxfp8_dynamic", torch::kMUSA, &quant_mxfp8_dynamic);
+  m.def(
+      "relu2_mxfp8_dynamic(Tensor up, Tensor(a!) activated, Tensor(b!) q, "
+      "Tensor(c!) scales, Tensor total_rows, int max_rows, int intermediate) "
+      "-> ()");
+  m.impl("relu2_mxfp8_dynamic", torch::kMUSA, &relu2_mxfp8_dynamic);
+  m.def(
+      "route_layout(Tensor topk_ids, int num_experts, int max_m_tiles, "
+      "int n_tiles, Tensor counts, Tensor padded, Tensor input_offsets, "
+      "Tensor output_offsets, Tensor route_rows, Tensor tasks, "
+      "Tensor total_padded, Tensor route_counter) -> ()");
+  m.impl("route_layout", torch::kMUSA, &route_layout);
+  m.def(
+      "build_tasks(Tensor counts, int num_experts, int max_m_tiles, "
+      "int n_tiles, Tensor tasks) -> ()");
+  m.impl("build_tasks", torch::kMUSA, &build_tasks);
+  m.def(
+      "scatter_rows(Tensor hidden, Tensor topk_ids, Tensor route_rows, "
+      "Tensor output_offsets, Tensor(a!) output, int topk, int hidden_size) "
+      "-> ()");
+  m.impl("scatter_rows", torch::kMUSA, &scatter_rows);
+  m.def(
+      "gather_routes(Tensor expert_output, Tensor topk_ids, Tensor route_rows, "
+      "Tensor output_offsets, Tensor(a!) route_output, int topk, "
+      "int hidden_size) -> ()");
+  m.impl("gather_routes", torch::kMUSA, &gather_routes);
   m.def(
       "relu2_mxfp8(Tensor up, Tensor(a!) activated, Tensor(b!) q, "
       "Tensor(c!) scales, int rows, int intermediate) -> ()");

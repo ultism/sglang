@@ -38,6 +38,7 @@ __global__ __launch_bounds__(128) void w4a8_grouped_m16_n64_kernel(
   __shared__ float __attribute__((aligned(256))) smem_output[M * N];
 
   const Task task = tasks[blockIdx.x];
+  if (task.expert < 0) return;
   const int expert = task.expert;
   const int tile_m = task.m_tile * M;
   const int tile_n = task.n_tile * N;

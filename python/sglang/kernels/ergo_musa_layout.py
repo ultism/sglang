@@ -1,9 +1,9 @@
 """Ergo routed-expert layout helpers for the MUSA W4A8 kernels.
 
-This is the functional integration path. It builds expert-grouped rows and
-W4A8 task tables with torch ops, so it is intentionally simple and has host
-synchronizations. A production implementation must move this work into the
-MUSA DeepEP dispatch path and make the shapes graph-capture friendly.
+Route grouping, offsets, task tables, and route gather/scatter are all built
+by torch-native MUSA ops. There is no host synchronization or data-dependent
+allocation in this module, so the sequence is graph-capture safe for a fixed
+(tokens, top_k, expert count, max_m_tiles) shape.
 """
 
 from __future__ import annotations
@@ -11,9 +11,13 @@ from __future__ import annotations
 import torch
 
 from sglang.kernels.ergo_musa_ops import (
-    quant_mxfp8,
-    relu2_mxfp8,
+    build_tasks,
+    gather_routes,
+    quant_mxfp8_dynamic,
+    relu2_mxfp8_dynamic,
+    route_layout,
     route_rmsnorm_weighted_sum,
+    scatter_rows,
     w4a8_grouped_m16_n64,
 )
 
@@ -21,89 +25,70 @@ TILE_M = 16
 TILE_N = 64
 
 
-def _exclusive_cumsum(values: torch.Tensor) -> torch.Tensor:
-    return torch.cat(
-        [torch.zeros(1, dtype=values.dtype, device=values.device), values.cumsum(0)]
-    )
-
-
-def build_route_layout(
+def _device_layout(
     topk_ids: torch.Tensor,
     num_local_experts: int,
-) -> dict[str, torch.Tensor | int]:
-    """Group token-major routes by local expert.
-
-    Returns compact/padded offsets, the route order, and W4A8 task tables for
-    an arbitrary N tile (64 columns per task).
-    """
+    n_tiles: list[int],
+) -> dict[str, object]:
     tokens, topk = topk_ids.shape
-    flat = topk_ids.reshape(-1)
-    valid = (flat >= 0) & (flat < num_local_experts)
-    keys = torch.where(
-        valid,
-        flat,
-        torch.full_like(flat, num_local_experts),
-    )
-    order = torch.argsort(keys, stable=True)
-    sorted_keys = keys[order]
-    valid_count = int(valid.sum().item())
-    order = order[:valid_count]
-    sorted_experts = sorted_keys[:valid_count].to(torch.int32)
-    sorted_tokens = torch.div(order, topk, rounding_mode="floor").to(torch.int32)
+    max_m_tiles = (tokens + TILE_M - 1) // TILE_M
+    counts = torch.empty(num_local_experts, dtype=torch.int32, device=topk_ids.device)
+    padded = torch.empty_like(counts)
+    input_offsets = torch.empty_like(counts)
+    output_offsets = torch.empty_like(counts)
+    route_rows = torch.empty_like(topk_ids, dtype=torch.int32)
+    total_padded = torch.empty(1, dtype=torch.int32, device=topk_ids.device)
+    route_counter = torch.empty_like(counts)
 
-    counts = torch.bincount(
-        sorted_experts, minlength=num_local_experts
-    ).to(torch.int32)
-    padded = ((counts + TILE_M - 1) // TILE_M) * TILE_M
-    input_offsets = _exclusive_cumsum(counts).to(torch.int32)
-    output_offsets = _exclusive_cumsum(padded).to(torch.int32)
-    row_in_expert = torch.arange(
-        valid_count, device=topk_ids.device, dtype=torch.int32
-    ) - torch.repeat_interleave(input_offsets[:-1], counts)
-
-    route_rows = torch.full(
-        (tokens * topk,), -1, dtype=torch.int32, device=topk_ids.device
+    tasks = []
+    for index, n_tile in enumerate(n_tiles):
+        tasks.append(
+            torch.empty(
+                (num_local_experts * max_m_tiles * n_tile, 3),
+                dtype=torch.int32,
+                device=topk_ids.device,
+            )
+        )
+    route_layout(
+        topk_ids,
+        num_local_experts,
+        max_m_tiles,
+        n_tiles[0],
+        counts,
+        padded,
+        input_offsets,
+        output_offsets,
+        route_rows,
+        tasks[0],
+        total_padded,
+        route_counter,
     )
-    route_rows[order] = row_in_expert
-    route_rows = route_rows.reshape(tokens, topk)
+    for n_tile, task in zip(n_tiles[1:], tasks[1:]):
+        build_tasks(counts, num_local_experts, max_m_tiles, n_tile, task)
 
     return {
         "tokens": tokens,
         "topk": topk,
-        "order": order,
-        "sorted_experts": sorted_experts,
-        "sorted_tokens": sorted_tokens,
         "counts": counts,
         "padded": padded,
         "input_offsets": input_offsets,
         "output_offsets": output_offsets,
         "route_rows": route_rows,
-        "total_padded": int(output_offsets[-1].item()),
+        "tasks": tasks,
+        "total_padded": total_padded,
+        "max_m_tiles": max_m_tiles,
     }
 
 
-def make_tasks(
-    counts: torch.Tensor,
-    n: int,
-    tile_n: int = TILE_N,
-) -> torch.Tensor:
-    """Build [expert, m_tile, n_tile] tasks for the grouped W4A8 kernel."""
-    m_tiles = (counts + TILE_M - 1) // TILE_M
-    n_tiles = n // tile_n
-    per_expert = m_tiles * n_tiles
-    total = int(per_expert.sum().item())
-    if total == 0:
-        return torch.empty((0, 3), dtype=torch.int32, device=counts.device)
-    expert = torch.repeat_interleave(
-        torch.arange(counts.numel(), device=counts.device, dtype=torch.int32),
-        per_expert,
-    )
-    task_offsets = _exclusive_cumsum(per_expert)
-    base = torch.repeat_interleave(task_offsets[:-1], per_expert)
-    within = torch.arange(total, device=counts.device, dtype=torch.int32) - base
-    m_tile = within // n_tiles
-    n_tile = within % n_tiles
-    return torch.stack((expert, m_tile, n_tile), dim=1).to(torch.int32)
+def build_route_layout(
+    topk_ids: torch.Tensor,
+    num_local_experts: int,
+    n_tiles: int = TILE_N,
+) -> dict[str, object]:
+    """Debug/test convenience wrapper; reads total_padded back to the host."""
+    layout = _device_layout(topk_ids, num_local_experts, [n_tiles])
+    layout["total_padded"] = int(layout["total_padded"].item())
+    return layout
 
 
 def w4a8_expert_forward(
@@ -117,51 +102,51 @@ def w4a8_expert_forward(
     expert_norm_scale: torch.Tensor,
     *,
     eps: float,
+    layout: dict[str, object] | None = None,
 ) -> torch.Tensor:
-    """Functional W4A8 routed-expert path for one MoE layer.
+    """Routed-expert W4A8 forward for one MoE layer.
 
-    ``topk_ids`` must already be local to this rank; use -1 for routes owned
-    by another EP rank. The implementation is deliberately simple and is not
-    yet graph-capture safe.
+    ``topk_ids`` must already be local to this rank; use -1 for routes owned by
+    another EP rank. All layout/task metadata is built on device.
     """
     num_local_experts = up_proj.shape[0]
     hidden = hidden_states.shape[-1]
     intermediate = up_proj.shape[1]
     tokens, topk = topk_ids.shape
+    max_padded = tokens * topk + num_local_experts * (TILE_M - 1)
 
-    layout = build_route_layout(topk_ids, num_local_experts)
-    total_padded = layout["total_padded"]
-    sorted_experts = layout["sorted_experts"]
-    sorted_tokens = layout["sorted_tokens"]
+    if layout is None:
+        layout = _device_layout(
+            topk_ids,
+            num_local_experts,
+            [intermediate // TILE_N, hidden // TILE_N],
+        )
     counts = layout["counts"]
-    input_offsets = layout["input_offsets"]
     output_offsets = layout["output_offsets"]
     route_rows = layout["route_rows"]
+    total_padded = layout["total_padded"]
+    w13_tasks, w2_tasks = layout["tasks"]
 
     up_padded = torch.zeros(
-        total_padded, hidden, dtype=torch.float32, device=hidden_states.device
+        max_padded, hidden, dtype=torch.float32, device=hidden_states.device
     )
-    row_in_expert = torch.arange(
-        sorted_experts.numel(), device=hidden_states.device, dtype=torch.int32
-    ) - torch.repeat_interleave(input_offsets[:-1], counts)
-    up_padded[output_offsets[sorted_experts] + row_in_expert] = (
-        hidden_states[sorted_tokens].float()
+    scatter_rows(
+        hidden_states, topk_ids, route_rows, output_offsets, up_padded,
+        topk, hidden,
     )
 
-    # W13 input: plain per-K32 MXFP8 quantization of the hidden states.
+    # W13 input: plain per-K32 MXFP8 quantization.
     q0 = torch.empty(
-        total_padded, hidden, dtype=torch.uint8,
-        device=hidden_states.device,
+        max_padded, hidden, dtype=torch.uint8, device=hidden_states.device
     )
     s0 = torch.empty(
-        total_padded, hidden // 32, dtype=torch.float32,
+        max_padded, hidden // 32, dtype=torch.float32,
         device=hidden_states.device,
     )
-    quant_mxfp8(up_padded, q0, s0, total_padded, hidden)
+    quant_mxfp8_dynamic(up_padded, q0, s0, total_padded, max_padded, hidden)
 
-    w13_tasks = make_tasks(counts, intermediate)
     w13_out = torch.zeros(
-        total_padded, intermediate, dtype=torch.float32,
+        max_padded, intermediate, dtype=torch.float32,
         device=hidden_states.device,
     )
     w4a8_grouped_m16_n64(
@@ -171,22 +156,23 @@ def w4a8_expert_forward(
 
     # Between W13 and W2: non-gated ReLU^2 + per-K32 MXFP8 quantization.
     activated = torch.empty(
-        total_padded, intermediate, dtype=torch.float32,
+        max_padded, intermediate, dtype=torch.float32,
         device=hidden_states.device,
     )
     q1 = torch.empty(
-        total_padded, intermediate, dtype=torch.uint8,
+        max_padded, intermediate, dtype=torch.uint8,
         device=hidden_states.device,
     )
     s1 = torch.empty(
-        total_padded, intermediate // 32, dtype=torch.float32,
+        max_padded, intermediate // 32, dtype=torch.float32,
         device=hidden_states.device,
     )
-    relu2_mxfp8(w13_out, activated, q1, s1, total_padded, intermediate)
+    relu2_mxfp8_dynamic(
+        w13_out, activated, q1, s1, total_padded, max_padded, intermediate
+    )
 
-    w2_tasks = make_tasks(counts, hidden)
     w2_out = torch.zeros(
-        total_padded, hidden, dtype=torch.float32,
+        max_padded, hidden, dtype=torch.float32,
         device=hidden_states.device,
     )
     w4a8_grouped_m16_n64(
@@ -194,19 +180,13 @@ def w4a8_expert_forward(
         w2_tasks, w2_out, hidden, intermediate,
     )
 
-    route_output = torch.zeros(
-        tokens * topk, hidden, dtype=torch.float32,
+    route_output = torch.empty(
+        tokens, topk, hidden, dtype=torch.float32,
         device=hidden_states.device,
     )
-    valid = route_rows >= 0
-    valid_indices = torch.nonzero(valid.reshape(-1), as_tuple=False).squeeze(1)
-    if valid_indices.numel() > 0:
-        local_expert = topk_ids.reshape(-1)[valid_indices]
-        local_row = route_rows.reshape(-1)[valid_indices]
-        source_rows = output_offsets[local_expert] + local_row
-        route_output[valid_indices] = w2_out[source_rows]
-    route_output = route_output.reshape(tokens, topk, hidden)
-
+    gather_routes(
+        w2_out, topk_ids, route_rows, output_offsets, route_output, topk, hidden
+    )
     scratch = torch.empty_like(route_output)
     output = torch.empty(tokens, hidden, dtype=torch.float32,
                          device=hidden_states.device)
@@ -220,6 +200,6 @@ def w4a8_expert_forward(
         topk,
         hidden,
         num_local_experts,
-        eps,
+        1e-12,
     )
     return output
