@@ -374,7 +374,7 @@ class ErgoRoutedExperts(nn.Module):
             from sglang.kernels.ergo_musa_layout import w4a8_expert_forward
 
             return w4a8_expert_forward(
-                hidden_states,
+                hidden_states.float(),
                 local_ids.to(torch.int32),
                 topk_weights.float(),
                 self.up_proj,
