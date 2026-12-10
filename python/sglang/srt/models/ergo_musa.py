@@ -342,8 +342,8 @@ class ErgoRoutedExperts(nn.Module):
 
             return w4a8_expert_forward(
                 hidden_states,
-                local_ids,
-                topk_weights,
+                local_ids.to(torch.int32),
+                topk_weights.float(),
                 self.up_proj,
                 self.up_proj_scale,
                 self.down_proj,
