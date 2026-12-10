@@ -46,8 +46,20 @@
   - MUSA capability 3.1 不再套用 CUDA `sm_80` 的 MXFP4 配置门禁；
   - W4A8 专家路径显式接收 FP32 激活，避免 BF16 输入触发算子 dtype
     断言。
+- **完整模型双机端到端已跑通**：136/137、16×MTT S5000、
+  TP16/EP16、上下文 8192，直接加载 `/mnt/share/models/Ergo` 官方
+  MXFP4 权重。权重加载约 99 s，KV cache 分配约 1.3 s；16 个 rank
+  的 decode graph `bs=[1,2,4,8]` 均捕获成功。真实权重 completion
+  与 chat 均正常，例如 “The capital of France is” 续写
+  “Paris. The capital of France is Paris.”。
+- 完整模型还通过了 8 并发、4096/8000 token 长输入和混合负载测试：
+  在一条请求持续 decode 时插入 8000 token prefill 与两个短请求，
+  三类请求均成功；日志中 prefill 发生在 `#running-req: 1` 时，
+  decode batch 显示 `musa graph: True`。首次出现的新 prefill 形状
+  仍可能触发 JIT（本轮 4096 token 冷请求约 141 s），同形状热请求
+  明显缩短（8000 token 约 2 s）。
 
-## 待接入
+## 剩余工作
 
 1. **W4A8 专家前向优化**：torch 原生算子已就绪并接入模型
    （`python/sglang/kernels/csrc/ergo_musa/`，`TORCH_LIBRARY`，无
@@ -64,18 +76,12 @@
      每 rank 对全部 token 算本地专家后归并，保证语义正确；后续再替换为
      MUSA DeepEP dispatch/combine。待办：按 prefill 大 T 评估固定任务网格
      的开销，并接入 DeepEP。
-2. **注意力后端**：Ergo 是 GQA + 混合 SWA/全局，不是 MLA/DSA。
-   需要在原生 MUSA FA 后端上验证 `RadixAttention` 的 hybrid layer
-   配置与 KV pool；QK-norm/RoPE 先走通用路径，FP8 KV 可后置。
-3. **非专家权重与 BF16 路径**：attention wqkv/wo、shared expert、
-   首层 dense、router、lm_head 复用已有 BF16 GEMM；确认 FP32
-   residual/RMSNorm 语义不被降级。
-4. **权重加载器**：按官方 checkpoint 名对齐（无 `model.` 前缀），
-   路由权重按 EP rank 切片，gate/router_bias 全量复制；attention
-   wqkv 走 QKVParallelLinear 的 fused shard loader。
-5. **PD 混合调度与整模验证**：tiny 的双机基础链路和 decode graph
-   已验证；完整模型还需 prefill/decode 混跑、整模型精度对拍、
-   KV 容量/长上下文、TTFT/TPOT/吞吐。DSpark 为可选路径。
+2. **精度与性能验收**：完整模型的功能链路、长上下文和混合负载已通过，
+   但还未做整模型 logits/reference 对拍、TTFT/TPOT/吞吐基线和
+   长时间稳定性测试。当前吞吐是 correctness-first 路径的数据，
+   不能当最终性能。
+3. **后续优化**：MUSA DeepEP 替换 EP all-reduce、prefill graph、
+   FP8 KV、DSpark 和固定任务网格/大 T 开销评估。DSpark 为可选路径。
 
 ## 当前运行现场
 
@@ -91,11 +97,20 @@
   `/tmp/opencode/run_ergo_tiny_container.sh`，端口 30000 只在 rank 0
   提供 HTTP。验证脚本已纳入仓库 `tools/ergo/tiny_e2e_test.py`
   （可用 `ERGO_BASE_URL` / `ERGO_MODEL` 覆盖默认地址和模型名）。
-- 136/137 完整模型曾按 TP16/EP16、上下文 8192、
-  `mem_fraction_static=0.85` 启动，但两节点都在 MCCL
-  `ncclCommInitRank` 报 `unhandled system error`，尚未进入权重加载。
-  下一步应把 138/139 已验证的宿主机驱动挂载和 MCCL/Gloo 环境原样用于
-  136/137，而不是回退单卡或改并行拓扑。
+- 136/137 已停止原有 GLM 容器（保留容器、未删除），并复用上述
+  138/139 验证过的宿主机驱动和 MCCL/Gloo 环境启动完整模型。
+  旧容器的 MCCL `unhandled system error` 根因是缺少
+  `/opt/host-driver` 挂载、`MCCL_IB_GID_INDEX=3` 和 Gloo 配置；
+  补齐后 16 个 rank 一次完成并行初始化。
+- 完整模型容器为 `ergo-full-136` / `ergo-full-137`，HTTP 入口
+  `172.31.0.136:30000`，模型名 `ergo`；启动脚本分别为
+  `/tmp/opencode/start_ergo_server.sh` 和
+  `/tmp/opencode/run_ergo_full_container.sh`。
+- 完整模型验证脚本已纳入仓库：
+  `tools/ergo/full_smoke_test.py`（completion/chat）、
+  `tools/ergo/full_stress_test.py`（8 并发、4096/8000 token）、
+  `tools/ergo/mixed_workload_test.py`（decode 期间插入长 prefill
+  和短请求）。三者均支持 `ERGO_BASE_URL` / `ERGO_MODEL`。
 
 ## 构建与环境注意
 
