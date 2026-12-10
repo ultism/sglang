@@ -161,6 +161,8 @@ class ErgoAttention(nn.Module):
         )
 
     def forward(self, hidden_states, positions, forward_batch):
+        if hidden_states.shape[0] == 0:
+            return hidden_states
         qkv, _ = self.wqkv(hidden_states)
         q, k, v = qkv.split(
             [
@@ -356,9 +358,13 @@ class ErgoRoutedExperts(nn.Module):
             valid, local_ids, torch.full_like(local_ids, -1)
         )
         local_count = self.up_proj.shape[0]
-        local_norm_scale = self.expert_output_norm.scale[
-            self.local_expert_start:self.local_expert_start + local_count
-        ]
+        norm_scale = self.expert_output_norm.scale
+        if norm_scale.shape[0] == local_count:
+            local_norm_scale = norm_scale
+        else:
+            local_norm_scale = norm_scale[
+                self.local_expert_start:self.local_expert_start + local_count
+            ]
         if self.backend == "w4a8":
             from sglang.kernels.ergo_musa_layout import w4a8_expert_forward
 
@@ -422,6 +428,8 @@ class ErgoMoE(nn.Module):
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if hidden_states.shape[0] == 0:
+            return hidden_states
         logits = torch.matmul(
             hidden_states.float(), self.gate_kernel.float().t()
         )
