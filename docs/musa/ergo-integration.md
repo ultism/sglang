@@ -64,8 +64,13 @@
    capture、KV 容量/长上下文、精度对拍、TTFT/TPOT/吞吐。
    DSpark 为可选路径。
 
-## 环境注意
+## 构建与环境注意
 
+- 运行时基线用上游 `main` 的 `docker/musa.Dockerfile`（Python 3.12 +
+  torch/torch_musa 2.13 + MUSA 5.2），不是 Harbor 里的旧 H3 定制镜像。
+  Jenkins job `sglang-musa-main-image`（`vnet-cpu-135`）复用 BuildKit
+  的 apt/pip 缓存和独立 layer cache；旧的 H3 layer cache 只读复用，
+  不覆盖。
 - 本仓库是最新上游 main；运行时需要与其匹配的 `sgl_kernel`。
   现有 GLM 镜像自带的 `sgl_kernel` 与之不完全匹配，导入全模型前需要
   在新容器里装齐依赖，不能拿 GLM 补丁环境直接当验证环境。
