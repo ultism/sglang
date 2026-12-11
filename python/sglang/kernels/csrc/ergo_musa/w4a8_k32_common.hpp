@@ -36,6 +36,22 @@ inline __host__ __device__ uint8_t e2m1_to_e4m3_bits(uint8_t code) {
   return table[code & 0x0f];
 }
 
+// Branchless-friendly equivalent of the table above.  E2M1 normals have
+// exponent bias 1 and E4M3 has bias 7, so the exponent shifts by +6 and the
+// single mantissa bit moves to bit 2.  The only special case is E2M1's
+// subnormal (exp=0, mantissa=1), which is 2^-1 and therefore E4M3 0x30.
+inline __host__ __device__ uint8_t e2m1_to_e4m3_bits_fast(uint8_t code) {
+  const uint8_t value = code & 0x0f;
+  const uint8_t sign = static_cast<uint8_t>((value & 0x08) << 4);
+  const uint8_t exponent = static_cast<uint8_t>((value >> 1) & 0x03);
+  const uint8_t mantissa = static_cast<uint8_t>(value & 0x01);
+  const uint8_t normal = static_cast<uint8_t>(
+      sign | ((exponent + 6) << 3) | (mantissa << 2));
+  const uint8_t subnormal = static_cast<uint8_t>(
+      sign | (mantissa ? 0x30 : 0x00));
+  return exponent == 0 ? subnormal : normal;
+}
+
 inline __host__ __device__ float pow2_int(int exponent) {
   float value = 1.0f;
   if (exponent >= 0) {

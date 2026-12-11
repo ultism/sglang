@@ -45,7 +45,9 @@ __global__ void route_rmsnorm_normalize_kernel(
     int routes,
     int hidden,
     int num_experts,
-    float eps) {
+    float eps,
+    const int* counts = nullptr,
+    int max_rows_per_expert = 0) {
   __shared__ float reduce[kRouteThreads];
   const int route = blockIdx.x;
   const int tid = threadIdx.x;
@@ -57,6 +59,10 @@ __global__ void route_rmsnorm_normalize_kernel(
       normalized_out[route * hidden + col] = 0.0f;
     }
     return;
+  }
+  if (counts != nullptr) {
+    const int slot = route - expert * max_rows_per_expert;
+    if (slot >= counts[expert]) return;
   }
 
   float values[kRouteColsPerThread];
@@ -121,6 +127,23 @@ __global__ void route_weighted_sum_t_kernel(
 }
 
 constexpr int kRouteSumThreads = 1024;
+
+inline void route_rmsnorm_normalize(
+    const float* expert_out,
+    const int32_t* expert_ids,
+    const float* norm_scales,
+    float* normalized_out,
+    int routes,
+    int hidden,
+    int num_experts,
+    float eps,
+    musaStream_t stream = 0,
+    const int* counts = nullptr,
+    int max_rows_per_expert = 0) {
+  route_rmsnorm_normalize_kernel<<<routes, kRouteThreads, 0, stream>>>(
+      expert_out, expert_ids, norm_scales, normalized_out,
+      routes, hidden, num_experts, eps, counts, max_rows_per_expert);
+}
 
 // Convenience launch for the two-kernel finalizer. `normalized_scratch` must
 // hold at least tokens*topk*hidden floats.

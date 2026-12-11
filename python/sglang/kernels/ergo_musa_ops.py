@@ -46,25 +46,43 @@ load_ergo_musa_ops()
 
 quant_mxfp8 = torch.ops.ergo_musa.quant_mxfp8
 quant_mxfp8_dynamic = torch.ops.ergo_musa.quant_mxfp8_dynamic
+quant_mxfp8_packed = torch.ops.ergo_musa.quant_mxfp8_packed
 relu2_mxfp8 = torch.ops.ergo_musa.relu2_mxfp8
 relu2_mxfp8_dynamic = torch.ops.ergo_musa.relu2_mxfp8_dynamic
+relu2_mxfp8_packed = torch.ops.ergo_musa.relu2_mxfp8_packed
 route_layout = torch.ops.ergo_musa.route_layout
 build_tasks = torch.ops.ergo_musa.build_tasks
 scatter_rows = torch.ops.ergo_musa.scatter_rows
 gather_routes = torch.ops.ergo_musa.gather_routes
+gather_packed_compact = torch.ops.ergo_musa.gather_packed_compact
+scatter_packed_compact = torch.ops.ergo_musa.scatter_packed_compact
 route_rmsnorm_weighted_sum = torch.ops.ergo_musa.route_rmsnorm_weighted_sum
+route_rmsnorm_normalize = torch.ops.ergo_musa.route_rmsnorm_normalize
+route_rmsnorm_normalize_packed = torch.ops.ergo_musa.route_rmsnorm_normalize_packed
 w4a8_grouped_m16_n64 = torch.ops.ergo_musa.w4a8_grouped_m16_n64
+w4a8_grouped_m16_n64_ksplit = torch.ops.ergo_musa.w4a8_grouped_m16_n64_ksplit
+w4a8_grouped_m16_pair_m = torch.ops.ergo_musa.w4a8_grouped_m16_pair_m
+router_gemm_shared = torch.ops.ergo_musa.router_gemm_shared
 
 __all__ = [
     "load_ergo_musa_ops",
     "quant_mxfp8",
     "quant_mxfp8_dynamic",
+    "quant_mxfp8_packed",
     "relu2_mxfp8",
     "relu2_mxfp8_dynamic",
+    "relu2_mxfp8_packed",
     "route_layout",
     "build_tasks",
     "scatter_rows",
     "gather_routes",
+    "gather_packed_compact",
+    "scatter_packed_compact",
     "route_rmsnorm_weighted_sum",
+    "route_rmsnorm_normalize",
+    "route_rmsnorm_normalize_packed",
     "w4a8_grouped_m16_n64",
+    "w4a8_grouped_m16_n64_ksplit",
+    "w4a8_grouped_m16_pair_m",
+    "router_gemm_shared",
 ]

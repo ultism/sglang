@@ -8,17 +8,27 @@ allocation in this module, so the sequence is graph-capture safe for a fixed
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 from sglang.kernels.ergo_musa_ops import (
     build_tasks,
+    gather_packed_compact,
     gather_routes,
     quant_mxfp8_dynamic,
+    quant_mxfp8_packed,
     relu2_mxfp8_dynamic,
+    relu2_mxfp8_packed,
     route_layout,
+    route_rmsnorm_normalize,
+    route_rmsnorm_normalize_packed,
     route_rmsnorm_weighted_sum,
+    scatter_packed_compact,
     scatter_rows,
     w4a8_grouped_m16_n64,
+    w4a8_grouped_m16_n64_ksplit,
+    w4a8_grouped_m16_pair_m,
 )
 
 TILE_M = 16
@@ -29,8 +39,13 @@ def _device_layout(
     topk_ids: torch.Tensor,
     num_local_experts: int,
     n_tiles: list[int],
+    *,
+    pair_m: bool = False,
 ) -> dict[str, object]:
     tokens, topk = topk_ids.shape
+    # top-k ids are distinct within a token, so one expert sees at most
+    # `tokens` rows, not `tokens * topk`.  This keeps decode task tables
+    # small (and avoids a data-dependent compact kernel).
     max_m_tiles = (tokens + TILE_M - 1) // TILE_M
     counts = torch.empty(num_local_experts, dtype=torch.int32, device=topk_ids.device)
     padded = torch.empty_like(counts)
@@ -40,31 +55,69 @@ def _device_layout(
     total_padded = torch.empty(1, dtype=torch.int32, device=topk_ids.device)
     route_counter = torch.empty_like(counts)
 
-    tasks = []
-    for index, n_tile in enumerate(n_tiles):
-        tasks.append(
+    if pair_m:
+        # One task covers two adjacent M16 tiles.  route_layout still needs a
+        # task buffer for its first n_tile, so give it a scratch table and
+        # build the pair tables separately.
+        max_m_pairs = (max_m_tiles + 1) // 2
+        route_tasks = torch.empty(
+            (num_local_experts * max_m_tiles * n_tiles[0], 3),
+            dtype=torch.int32,
+            device=topk_ids.device,
+        )
+        tasks = [
             torch.empty(
-                (num_local_experts * max_m_tiles * n_tile, 3),
+                (num_local_experts * max_m_pairs * n_tile, 3),
                 dtype=torch.int32,
                 device=topk_ids.device,
             )
+            for n_tile in n_tiles
+        ]
+        route_layout(
+            topk_ids,
+            num_local_experts,
+            max_m_tiles,
+            n_tiles[0],
+            counts,
+            padded,
+            input_offsets,
+            output_offsets,
+            route_rows,
+            route_tasks,
+            total_padded,
+            route_counter,
         )
-    route_layout(
-        topk_ids,
-        num_local_experts,
-        max_m_tiles,
-        n_tiles[0],
-        counts,
-        padded,
-        input_offsets,
-        output_offsets,
-        route_rows,
-        tasks[0],
-        total_padded,
-        route_counter,
-    )
-    for n_tile, task in zip(n_tiles[1:], tasks[1:]):
-        build_tasks(counts, num_local_experts, max_m_tiles, n_tile, task)
+        counts_pairs = ((counts + 31) >> 5) << 4
+        for n_tile, task in zip(n_tiles, tasks):
+            build_tasks(
+                counts_pairs, num_local_experts, max_m_pairs, n_tile, task
+            )
+    else:
+        tasks = []
+        for n_tile in n_tiles:
+            tasks.append(
+                torch.empty(
+                    (num_local_experts * max_m_tiles * n_tile, 3),
+                    dtype=torch.int32,
+                    device=topk_ids.device,
+                )
+            )
+        route_layout(
+            topk_ids,
+            num_local_experts,
+            max_m_tiles,
+            n_tiles[0],
+            counts,
+            padded,
+            input_offsets,
+            output_offsets,
+            route_rows,
+            tasks[0],
+            total_padded,
+            route_counter,
+        )
+        for n_tile, task in zip(n_tiles[1:], tasks[1:]):
+            build_tasks(counts, num_local_experts, max_m_tiles, n_tile, task)
 
     return {
         "tokens": tokens,
@@ -103,6 +156,10 @@ def _w4a8_expert_forward_chunk(
     *,
     eps: float,
     layout: dict[str, object] | None = None,
+    force_ksplit: bool | None = None,
+    ksplit_w13: int | None = None,
+    pre_scattered: bool = False,
+    force_pair_m: bool | None = None,
 ) -> torch.Tensor:
     """Routed-expert W4A8 forward for one MoE layer.
 
@@ -113,27 +170,61 @@ def _w4a8_expert_forward_chunk(
     hidden = hidden_states.shape[-1]
     intermediate = up_proj.shape[1]
     tokens, topk = topk_ids.shape
+    # Keep the large DeepEP receive buffer in BF16. Only the bounded
+    # per-chunk workspace needs FP32.
+    hidden_states = hidden_states.float()
     max_padded = tokens * topk + num_local_experts * (TILE_M - 1)
+    if os.environ.get("SGLANG_ERGO_DEBUG_W4A8_SHAPES") == "1":
+        print(
+            "ERGO_W4A8_SHAPE",
+            f"tokens={tokens} topk={topk} local_experts={num_local_experts} "
+            f"max_padded={max_padded} hidden={hidden} "
+            f"hidden_states={tuple(hidden_states.shape)} "
+            f"topk_ids={tuple(topk_ids.shape)}",
+            flush=True,
+        )
 
+    use_pair_m = (
+        (
+            force_pair_m is True
+            or (
+                layout is None
+                and (tokens >= 128 if force_pair_m is None else force_pair_m)
+            )
+        )
+        and os.environ.get("SGLANG_ERGO_W4A8_PAIR_M", "1") == "1"
+    )
+    use_ksplit = (
+        (tokens <= 16 if force_ksplit is None else force_ksplit)
+        and os.environ.get("SGLANG_ERGO_W4A8_KSPLIT", "1") == "1"
+    )
+    w13_split = (8 if tokens <= 2 else 4) if ksplit_w13 is None else ksplit_w13
+    w2_split = 4
     if layout is None:
         layout = _device_layout(
             topk_ids,
             num_local_experts,
             [intermediate // TILE_N, hidden // TILE_N],
+            pair_m=use_pair_m,
         )
     counts = layout["counts"]
     output_offsets = layout["output_offsets"]
-    route_rows = layout["route_rows"]
+    route_rows = None if pre_scattered else layout["route_rows"]
     total_padded = layout["total_padded"]
     w13_tasks, w2_tasks = layout["tasks"]
 
-    up_padded = torch.zeros(
-        max_padded, hidden, dtype=torch.float32, device=hidden_states.device
-    )
-    scatter_rows(
-        hidden_states, topk_ids, route_rows, output_offsets, up_padded,
-        topk, hidden,
-    )
+    if pre_scattered:
+        max_padded = tokens
+        up_padded = hidden_states.float()
+    else:
+        up_padded = torch.zeros(
+            max_padded, hidden, dtype=torch.float32,
+            device=hidden_states.device,
+        )
+        scatter_rows(
+            hidden_states, topk_ids, route_rows, output_offsets, up_padded,
+            topk, hidden,
+        )
 
     # W13 input: plain per-K32 MXFP8 quantization.
     q0 = torch.empty(
@@ -149,10 +240,27 @@ def _w4a8_expert_forward_chunk(
         max_padded, intermediate, dtype=torch.float32,
         device=hidden_states.device,
     )
-    w4a8_grouped_m16_n64(
-        q0, s0, up_proj, up_scale, counts, output_offsets, output_offsets,
-        w13_tasks, w13_out, intermediate, hidden,
-    )
+    if use_pair_m:
+        w4a8_grouped_m16_pair_m(
+            q0, s0, up_proj, up_scale, counts, output_offsets, output_offsets,
+            w13_tasks, w13_out, intermediate, hidden,
+        )
+    elif use_ksplit:
+        w13_partial = torch.empty(
+            w13_split * max_padded * intermediate,
+            dtype=torch.float32,
+            device=hidden_states.device,
+        )
+        w4a8_grouped_m16_n64_ksplit(
+            q0, s0, up_proj, up_scale, counts, output_offsets,
+            output_offsets, w13_tasks, w13_partial, w13_out,
+            intermediate, hidden, w13_split, max_padded,
+        )
+    else:
+        w4a8_grouped_m16_n64(
+            q0, s0, up_proj, up_scale, counts, output_offsets, output_offsets,
+            w13_tasks, w13_out, intermediate, hidden,
+        )
 
     # Between W13 and W2: non-gated ReLU^2 + per-K32 MXFP8 quantization.
     activated = torch.empty(
@@ -175,18 +283,39 @@ def _w4a8_expert_forward_chunk(
         max_padded, hidden, dtype=torch.float32,
         device=hidden_states.device,
     )
-    w4a8_grouped_m16_n64(
-        q1, s1, down_proj, down_scale, counts, output_offsets, output_offsets,
-        w2_tasks, w2_out, hidden, intermediate,
-    )
+    if use_pair_m:
+        w4a8_grouped_m16_pair_m(
+            q1, s1, down_proj, down_scale, counts, output_offsets,
+            output_offsets, w2_tasks, w2_out, hidden, intermediate,
+        )
+    elif use_ksplit:
+        w2_partial = torch.empty(
+            w2_split * max_padded * hidden,
+            dtype=torch.float32,
+            device=hidden_states.device,
+        )
+        w4a8_grouped_m16_n64_ksplit(
+            q1, s1, down_proj, down_scale, counts, output_offsets,
+            output_offsets, w2_tasks, w2_partial, w2_out, hidden,
+            intermediate, w2_split, max_padded,
+        )
+    else:
+        w4a8_grouped_m16_n64(
+            q1, s1, down_proj, down_scale, counts, output_offsets,
+            output_offsets, w2_tasks, w2_out, hidden, intermediate,
+        )
 
-    route_output = torch.empty(
-        tokens, topk, hidden, dtype=torch.float32,
-        device=hidden_states.device,
-    )
-    gather_routes(
-        w2_out, topk_ids, route_rows, output_offsets, route_output, topk, hidden
-    )
+    if pre_scattered:
+        route_output = w2_out.unsqueeze(1)
+    else:
+        route_output = torch.empty(
+            tokens, topk, hidden, dtype=torch.float32,
+            device=hidden_states.device,
+        )
+        gather_routes(
+            w2_out, topk_ids, route_rows, output_offsets, route_output,
+            topk, hidden,
+        )
     scratch = torch.empty_like(route_output)
     output = torch.empty(tokens, hidden, dtype=torch.float32,
                          device=hidden_states.device)
@@ -217,6 +346,9 @@ def w4a8_expert_forward(
     eps: float,
     layout: dict[str, object] | None = None,
     max_tokens_per_chunk: int = 512,
+    output_dtype: torch.dtype = torch.float32,
+    force_ksplit: bool | None = None,
+    ksplit_w13: int | None = None,
 ) -> torch.Tensor:
     """Routed-expert W4A8 forward, chunked to bound prefill workspace.
 
@@ -225,15 +357,24 @@ def w4a8_expert_forward(
     safe for a fixed token count.
     """
     tokens = hidden_states.shape[0]
+    if tokens == 0:
+        return torch.empty(
+            0,
+            hidden_states.shape[-1],
+            dtype=output_dtype,
+            device=hidden_states.device,
+        )
     if tokens <= max_tokens_per_chunk:
-        return _w4a8_expert_forward_chunk(
+        output = _w4a8_expert_forward_chunk(
             hidden_states, topk_ids, topk_weights, up_proj, up_scale,
             down_proj, down_scale, expert_norm_scale, eps=eps, layout=layout,
+            force_ksplit=force_ksplit, ksplit_w13=ksplit_w13,
         )
+        return output.to(output_dtype)
     if layout is not None:
         raise ValueError("a precomputed full layout cannot be used with chunking")
     output = torch.empty(
-        tokens, hidden_states.shape[-1], dtype=torch.float32,
+        tokens, hidden_states.shape[-1], dtype=output_dtype,
         device=hidden_states.device,
     )
     for start in range(0, tokens, max_tokens_per_chunk):
@@ -249,6 +390,234 @@ def w4a8_expert_forward(
                 down_scale,
                 expert_norm_scale,
                 eps=eps,
-            )
+                force_ksplit=force_ksplit,
+                ksplit_w13=ksplit_w13,
+            ).to(output_dtype)
         )
     return output
+
+def w4a8_packed_expert_forward_compact(
+    packed_hidden: torch.Tensor,
+    counts: torch.Tensor,
+    up_proj: torch.Tensor,
+    up_scale: torch.Tensor,
+    down_proj: torch.Tensor,
+    down_scale: torch.Tensor,
+    expert_norm_scale: torch.Tensor,
+    *,
+    eps: float,
+    max_routes: int | None = None,
+) -> torch.Tensor:
+    """Evaluate packed expert slots with graph-safe route compaction.
+
+    The low-latency packed layout reserves ``max_rows`` slots per local expert,
+    while only ``counts[e]`` rows are valid.  Fixed-shape MUSA gather/scatter
+    kernels move the valid rows into a route-major workspace padded to the
+    W4A8 M16 tile.  The regular routed-expert kernels then process only the
+    valid padded rows, and the result is scattered back to the packed layout
+    expected by ``low_latency_combine``.  No host synchronization or
+    data-dependent allocation is used, so this is safe inside decode graph
+    capture.
+    """
+    local_experts, max_rows, hidden = packed_hidden.shape
+    intermediate = up_proj.shape[1]
+    device = packed_hidden.device
+    counts = counts.to(torch.int32)
+    if max_routes is None:
+        max_routes = max_rows * 8
+
+    src_offsets = torch.cumsum(counts, dim=0, dtype=torch.int32) - counts
+    padded = ((counts + (TILE_M - 1)) >> 4) << 4
+    dst_offsets = torch.cumsum(padded, dim=0, dtype=torch.int32) - padded
+    total_padded = (dst_offsets[-1] + padded[-1]).reshape(1)
+    capacity = max_routes + local_experts * (TILE_M - 1)
+    max_m_tiles = (max_routes + TILE_M - 1) // TILE_M
+
+    compact_hidden = torch.zeros(
+        capacity, hidden, dtype=torch.bfloat16, device=device
+    )
+    compact_ids = torch.full(
+        (capacity, 1), -1, dtype=torch.int32, device=device
+    )
+    gather_packed_compact(
+        packed_hidden,
+        counts,
+        src_offsets,
+        dst_offsets,
+        compact_hidden,
+        compact_ids,
+        max_rows,
+        hidden,
+    )
+
+    use_pair_m = max_routes > 1024
+    if use_pair_m:
+        max_m_pairs = (max_m_tiles + 1) // 2
+        counts_pairs = ((counts + 31) >> 5) << 4
+        tasks = []
+        for n_tile in (intermediate // TILE_N, hidden // TILE_N):
+            task = torch.empty(
+                (local_experts * max_m_pairs * n_tile, 3),
+                dtype=torch.int32,
+                device=device,
+            )
+            build_tasks(counts_pairs, local_experts, max_m_pairs, n_tile, task)
+            tasks.append(task)
+    else:
+        tasks = []
+        for n_tile in (intermediate // TILE_N, hidden // TILE_N):
+            task = torch.empty(
+                (local_experts * max_m_tiles * n_tile, 3),
+                dtype=torch.int32,
+                device=device,
+            )
+            build_tasks(counts, local_experts, max_m_tiles, n_tile, task)
+            tasks.append(task)
+    layout = {
+        "counts": counts,
+        "output_offsets": dst_offsets,
+        "total_padded": total_padded,
+        "tasks": tuple(tasks),
+    }
+    compact_weights = torch.ones(
+        capacity, 1, dtype=torch.float32, device=device
+    )
+    compact_out = _w4a8_expert_forward_chunk(
+        compact_hidden,
+        compact_ids,
+        compact_weights,
+        up_proj,
+        up_scale,
+        down_proj,
+        down_scale,
+        expert_norm_scale,
+        eps=eps,
+        layout=layout,
+        pre_scattered=True,
+        force_pair_m=use_pair_m,
+        force_ksplit=False,
+    ).to(torch.bfloat16)
+    packed_out = torch.zeros_like(packed_hidden)
+    scatter_packed_compact(
+        compact_out,
+        counts,
+        dst_offsets,
+        src_offsets,
+        packed_out,
+        max_rows,
+        hidden,
+    )
+    return packed_out
+
+
+def w4a8_packed_expert_forward(
+    packed_hidden: torch.Tensor,
+    counts: torch.Tensor,
+    up_proj: torch.Tensor,
+    up_scale: torch.Tensor,
+    down_proj: torch.Tensor,
+    down_scale: torch.Tensor,
+    expert_norm_scale: torch.Tensor,
+    *,
+    eps: float,
+) -> torch.Tensor:
+    """Evaluate packed low-latency DeepEP expert slots.
+
+    ``packed_hidden`` has shape ``[local_experts, max_rows, hidden]`` and
+    ``counts[e]`` valid rows at the start of slot ``e``.  The returned tensor
+    has the same packed layout and is BF16, ready for low-latency combine.
+    """
+    local_experts, max_rows, hidden = packed_hidden.shape
+    intermediate = up_proj.shape[1]
+    rows = local_experts * max_rows
+    device = packed_hidden.device
+    counts = counts.to(torch.int32)
+    offsets = (
+        torch.arange(local_experts, dtype=torch.int32, device=device) * max_rows
+    )
+    max_m_tiles = (max_rows + TILE_M - 1) // TILE_M
+
+    x = packed_hidden.reshape(rows, hidden).float()
+    q0 = torch.empty(rows, hidden, dtype=torch.uint8, device=device)
+    s0 = torch.empty(rows, hidden // 32, dtype=torch.float32, device=device)
+    quant_mxfp8_packed(x, q0, s0, counts, max_rows, hidden)
+
+    tasks = []
+    for n_tile in (intermediate // TILE_N, hidden // TILE_N):
+        task = torch.empty(
+            (local_experts * max_m_tiles * n_tile, 3),
+            dtype=torch.int32,
+            device=device,
+        )
+        build_tasks(counts, local_experts, max_m_tiles, n_tile, task)
+        tasks.append(task)
+    w13_tasks, w2_tasks = tasks
+
+    use_ksplit = (
+        max_rows <= 128
+        and os.environ.get("SGLANG_ERGO_W4A8_KSPLIT", "1") == "1"
+    )
+    w13_split = 8 if max_rows <= 32 else 4
+    w2_split = 4
+
+    w13_out = torch.zeros(rows, intermediate, dtype=torch.float32, device=device)
+    if use_ksplit:
+        w13_partial = torch.empty(
+            w13_split * rows * intermediate,
+            dtype=torch.float32,
+            device=device,
+        )
+        w4a8_grouped_m16_n64_ksplit(
+            q0, s0, up_proj, up_scale, counts, offsets, offsets,
+            w13_tasks, w13_partial, w13_out, intermediate, hidden,
+            w13_split, rows,
+        )
+    else:
+        w4a8_grouped_m16_n64(
+            q0, s0, up_proj, up_scale, counts, offsets, offsets,
+            w13_tasks, w13_out, intermediate, hidden,
+        )
+
+    activated = torch.empty(
+        rows, intermediate, dtype=torch.float32, device=device
+    )
+    q1 = torch.empty(rows, intermediate, dtype=torch.uint8, device=device)
+    s1 = torch.empty(
+        rows, intermediate // 32, dtype=torch.float32, device=device
+    )
+    relu2_mxfp8_packed(
+        w13_out, activated, q1, s1, counts, max_rows, intermediate
+    )
+
+    w2_out = torch.zeros(rows, hidden, dtype=torch.float32, device=device)
+    if use_ksplit:
+        w2_partial = torch.empty(
+            w2_split * rows * hidden, dtype=torch.float32, device=device
+        )
+        w4a8_grouped_m16_n64_ksplit(
+            q1, s1, down_proj, down_scale, counts, offsets, offsets,
+            w2_tasks, w2_partial, w2_out, hidden, intermediate,
+            w2_split, rows,
+        )
+    else:
+        w4a8_grouped_m16_n64(
+            q1, s1, down_proj, down_scale, counts, offsets, offsets,
+            w2_tasks, w2_out, hidden, intermediate,
+        )
+
+    row_experts = torch.arange(
+        local_experts, dtype=torch.int32, device=device
+    ).repeat_interleave(max_rows)
+    normalized = torch.zeros_like(w2_out)
+    route_rmsnorm_normalize_packed(
+        w2_out,
+        row_experts,
+        expert_norm_scale,
+        normalized,
+        counts,
+        max_rows,
+        hidden,
+        local_experts,
+        eps,
+    )
+    return normalized.reshape(local_experts, max_rows, hidden).to(torch.bfloat16)

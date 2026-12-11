@@ -82,13 +82,19 @@ __global__ __launch_bounds__(128) void w4a8_grouped_m16_n64_kernel(
         smem_a_plain[index].storage = 0;
       }
     }
-    for (int index = threadIdx.x; index < N * K_ATOM; index += blockDim.x) {
-      const int row = index / K_ATOM;
-      const int lane = index % K_ATOM;
-      const int column = k_offset + lane;
+    // One packed byte holds two adjacent K elements.  Decode it once and
+    // write the pair together instead of loading/converting it twice.
+    constexpr int K_PAIRS = K_ATOM / 2;
+    for (int index = threadIdx.x; index < N * K_PAIRS;
+         index += blockDim.x) {
+      const int row = index / K_PAIRS;
+      const int pair = index % K_PAIRS;
       const uint8_t packed =
-          expert_w[(tile_n + row) * (k_total / 2) + column / 2];
-      smem_b_plain[index].storage = e2m1_to_e4m3_bits(nibble(packed, column));
+          expert_w[(tile_n + row) * (k_total / 2) + k_offset / 2 + pair];
+      smem_b_plain[row * K_ATOM + pair * 2].storage =
+          e2m1_to_e4m3_bits_fast(packed & 0x0f);
+      smem_b_plain[row * K_ATOM + pair * 2 + 1].storage =
+          e2m1_to_e4m3_bits_fast(packed >> 4);
     }
     for (int index = threadIdx.x; index < M; index += blockDim.x) {
       smem_scale_a[index] = index < valid_rows
