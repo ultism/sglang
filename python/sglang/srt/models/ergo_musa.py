@@ -15,7 +15,9 @@ default to the w4a8 backend and must not be used with the reference backend.
 
 from __future__ import annotations
 
+import json
 import os
+from contextlib import nullcontext
 from typing import Iterable, Optional, Tuple
 
 import torch
@@ -23,6 +25,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.srt.configs.ergo import ErgoConfig
+from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
     QKVParallelLinear,
@@ -41,8 +44,200 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 
 
+def _profile_region(name: str):
+    if os.environ.get("SGLANG_ERGO_BLOCK_PROFILE") == "1":
+        return torch.profiler.record_function(name)
+    return nullcontext()
+
+
 def _bf16(value: torch.Tensor) -> torch.Tensor:
     return value.to(torch.bfloat16).float()
+
+
+def _token_sizes(total: int, world_size: int) -> list[int]:
+    base, remainder = divmod(int(total), int(world_size))
+    return [base + (1 if rank < remainder else 0) for rank in range(world_size)]
+
+
+def _shard_token_rows(
+    value: torch.Tensor, sizes: list[int], rank: int
+) -> torch.Tensor:
+    start = sum(sizes[:rank])
+    return value[start:start + sizes[rank]].contiguous()
+
+
+def _gather_token_rows(
+    value: torch.Tensor, sizes: list[int], group
+) -> torch.Tensor:
+    """All-gather unequal token shards, trimming collective padding."""
+    world_size = len(sizes)
+    max_size = max(sizes)
+    if max_size == 0:
+        return value
+    padded = value.new_zeros((max_size,) + value.shape[1:])
+    padded[: value.shape[0]].copy_(value)
+    gathered = group.all_gather(padded, dim=0)
+    chunks = gathered.split(max_size, dim=0)
+    return torch.cat(
+        [chunks[rank][: sizes[rank]] for rank in range(world_size)], dim=0
+    )
+
+
+def _reduce_scatter_token_rows(
+    value: torch.Tensor, sizes: list[int], group
+) -> torch.Tensor:
+    """Sum TP partial rows and keep this rank's unpadded token shard."""
+    rank = int(group.rank_in_group)
+    force_all_reduce = os.environ.get("SGLANG_ERGO_SP_FORCE_AR_RS") == "1"
+    if all(size == sizes[0] for size in sizes) and not force_all_reduce:
+        if (
+            os.environ.get("SGLANG_ERGO_SP_RS_FP32") == "1"
+            and value.dtype != torch.float32
+        ):
+            output32 = torch.empty(
+                (sizes[rank],) + value.shape[1:],
+                dtype=torch.float32,
+                device=value.device,
+            )
+            torch.distributed.reduce_scatter_tensor(
+                output32, value.float().contiguous(), group=group.device_group
+            )
+            output = output32.to(value.dtype)
+        else:
+            output = value.new_empty((sizes[rank],) + value.shape[1:])
+            torch.distributed.reduce_scatter_tensor(
+                output, value.contiguous(), group=group.device_group
+            )
+    else:
+        # MUSA's variable-size reduce-scatter can hang. Keep the token-sharded
+        # dataflow correct for odd lengths; equal-sized prefill chunks use the
+        # true reduce-scatter path above.
+        if (
+            os.environ.get("SGLANG_ERGO_SP_FORCE_AR_FP32") == "1"
+            and value.dtype != torch.float32
+        ):
+            reduced = group.all_reduce(value.float().clone()).to(value.dtype)
+        else:
+            reduced = group.all_reduce(value.clone())
+        output = _shard_token_rows(reduced, sizes, rank)
+    if os.environ.get("SGLANG_ERGO_SP_DEBUG_RS") == "1":
+        debug_value = value.float()
+        debug_output = torch.empty(
+            (sizes[rank],) + value.shape[1:],
+            dtype=torch.float32,
+            device=value.device,
+        )
+        torch.distributed.reduce_scatter_tensor(
+            debug_output, debug_value.contiguous(), group=group.device_group
+        )
+        reduced = group.all_reduce(debug_value.clone())
+        expected = _shard_token_rows(reduced, sizes, rank)
+        if rank == 0:
+            diff = (debug_output - expected).abs().max().item()
+            scale = expected.abs().max().item()
+            print(
+                f"ERGO_RS_CHECK tokens={value.shape[0]} "
+                f"local={output.shape[0]} max_diff={diff} "
+                f"ref_max={scale} rel={diff / max(scale, 1e-12):.3g}",
+                flush=True,
+            )
+    return output
+
+
+def _token_sharded_mlp(module, value, sizes, group):
+    """Run a TP-sharded MLP on the full sequence, then re-shard tokens."""
+    full_value = _gather_token_rows(value, sizes, group)
+    full_output = module(full_value, skip_all_reduce=True)
+    output = _reduce_scatter_token_rows(full_output, sizes, group)
+    if os.environ.get("SGLANG_ERGO_SP_DEBUG_MLP") == "1":
+        debug_value = full_output.float()
+        debug_output = torch.empty(
+            (sizes[int(group.rank_in_group)],) + full_output.shape[1:],
+            dtype=torch.float32,
+            device=full_output.device,
+        )
+        torch.distributed.reduce_scatter_tensor(
+            debug_output, debug_value.contiguous(), group=group.device_group
+        )
+        reduced = group.all_reduce(debug_value.clone())
+        expected = _shard_token_rows(
+            reduced, sizes, int(group.rank_in_group)
+        )
+        if int(group.rank_in_group) == 0:
+            diff = (debug_output - expected).abs().max().item()
+            scale = expected.abs().max().item()
+            print(
+                f"ERGO_MLP_RS_CHECK tokens={full_output.shape[0]} "
+                f"local={output.shape[0]} max_diff={diff} "
+                f"ref_max={scale} rel={diff / max(scale, 1e-12):.3g}",
+                flush=True,
+            )
+    return output
+
+
+def _use_token_sharded_prefill(forward_batch) -> bool:
+    if os.environ.get("SGLANG_ERGO_A2A_TOKEN_SHARD") != "1":
+        return False
+    if os.environ.get("SGLANG_ERGO_EP_BACKEND", "").lower() != "deepep":
+        return False
+    if forward_batch is None or not forward_batch.forward_mode.is_extend():
+        return False
+    from sglang.srt.runtime_context import get_parallel
+
+    parallel = get_parallel()
+    return (
+        int(getattr(parallel, "moe_ep_size", 1)) > 1
+        and int(getattr(parallel.tp_group, "world_size", 1)) > 1
+    )
+
+
+_EPLB_MAP_CACHE = None
+
+
+def _eplb_order_for_layer(layer_id: int):
+    global _EPLB_MAP_CACHE
+    path = os.environ.get("SGLANG_ERGO_EPLB_MAP")
+    if not path:
+        return None
+    if _EPLB_MAP_CACHE is None or _EPLB_MAP_CACHE[0] != path:
+        with open(path) as handle:
+            _EPLB_MAP_CACHE = (path, json.load(handle))
+    order = _EPLB_MAP_CACHE[1].get("layers", {}).get(str(layer_id))
+    if order is None:
+        return None
+    return [int(expert) for expert in order]
+
+
+def _sglang_ep_dispatch_algorithm():
+    try:
+        from sglang.srt.runtime_context import get_exec
+
+        return get_exec().moe.ep_dispatch_algorithm
+    except (AttributeError, ValueError):
+        return None
+
+
+def _sglang_expert_order_for_layer(layer_id: int):
+    """Physical-to-logical order from SGLang EPLB metadata, if enabled."""
+    if _sglang_ep_dispatch_algorithm() is None:
+        return None
+    from sglang.srt.eplb.expert_location import (
+        get_global_expert_location_metadata,
+    )
+
+    metadata = get_global_expert_location_metadata()
+    if metadata is None:
+        raise RuntimeError(
+            "SGLang expert dispatch is enabled but expert-location metadata "
+            "has not been initialized."
+        )
+    return [
+        int(expert)
+        for expert in metadata.physical_to_logical_map[layer_id]
+        .detach()
+        .cpu()
+        .tolist()
+    ]
 
 
 def _ue8m0_to_float(raw: torch.Tensor) -> torch.Tensor:
@@ -160,7 +355,9 @@ class ErgoAttention(nn.Module):
             prefix=add_prefix("attn", prefix),
         )
 
-    def forward(self, hidden_states, positions, forward_batch):
+    def forward(
+        self, hidden_states, positions, forward_batch, token_sharded=False
+    ):
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.wqkv(hidden_states)
@@ -179,6 +376,14 @@ class ErgoAttention(nn.Module):
         if self.rotary_emb is not None:
             q, k = self.rotary_emb(positions, q, k)
         attn_out = self.attn(q, k, v, forward_batch)
+        if token_sharded:
+            partial, _ = self.wo(attn_out, skip_all_reduce=True)
+            sizes = _token_sizes(
+                positions.shape[0], int(self.wo.tp_group.world_size)
+            )
+            return _reduce_scatter_token_rows(
+                partial, sizes, self.wo.tp_group
+            )
         output, _ = self.wo(attn_out)
         return output
 
@@ -203,9 +408,16 @@ class ErgoDense(nn.Module):
             parallel_group="attn_tp",
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, skip_all_reduce: bool = False
+    ) -> torch.Tensor:
+        if x.shape[0] == 0:
+            return x
         up, _ = self.up(x)
-        return self.down(torch.relu(up.float()).pow(2).to(up.dtype))[0]
+        return self.down(
+            torch.relu(up.float()).pow(2).to(up.dtype),
+            skip_all_reduce=skip_all_reduce,
+        )[0]
 
 
 class ErgoSharedExpert(nn.Module):
@@ -226,9 +438,16 @@ class ErgoSharedExpert(nn.Module):
             parallel_group="attn_tp",
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, skip_all_reduce: bool = False
+    ) -> torch.Tensor:
+        if x.shape[0] == 0:
+            return x
         up, _ = self.up_proj(x)
-        down, _ = self.down_proj(torch.relu(up.float()).pow(2).to(up.dtype))
+        down, _ = self.down_proj(
+            torch.relu(up.float()).pow(2).to(up.dtype),
+            skip_all_reduce=skip_all_reduce,
+        )
         return down
 
 
@@ -267,7 +486,9 @@ class ErgoRoutedExperts(nn.Module):
     exercised with the reference implementation.
     """
 
-    def __init__(self, config: ErgoConfig, backend: str) -> None:
+    def __init__(
+        self, config: ErgoConfig, backend: str, layer_id: int = 0
+    ) -> None:
         super().__init__()
         self.num_experts = config.num_experts
         self.hidden_size = config.hidden_size
@@ -282,8 +503,59 @@ class ErgoRoutedExperts(nn.Module):
         except Exception:
             self.ep_size = 1
             self.ep_rank = 0
-        self.local_expert_start = self.ep_rank * (
-            config.num_experts // max(1, self.ep_size)
+
+        order = _sglang_expert_order_for_layer(layer_id)
+        self.uses_physical_dispatch = order is not None
+        if order is None:
+            order = _eplb_order_for_layer(layer_id)
+        if order is None:
+            order = list(range(config.num_experts))
+        if len(order) % self.ep_size != 0:
+            raise ValueError(
+                f"EPLB map has {len(order)} slots, not divisible by "
+                f"EP size {self.ep_size}"
+            )
+        self.local_count = len(order) // self.ep_size
+        self.dispatch_num_experts = len(order)
+        self.local_expert_start = self.ep_rank * self.local_count
+        local_ids = order[
+            self.local_expert_start:self.local_expert_start + self.local_count
+        ]
+        self.register_buffer(
+            "local_expert_ids",
+            torch.tensor(local_ids, dtype=torch.long),
+            persistent=True,
+        )
+        global_to_local = torch.full(
+            (config.num_experts,), -1, dtype=torch.long
+        )
+        for local_index, global_expert in enumerate(local_ids):
+            if global_to_local[global_expert] < 0:
+                global_to_local[global_expert] = local_index
+        self.register_buffer(
+            "global_to_local", global_to_local, persistent=True
+        )
+        slots = [[] for _ in range(config.num_experts)]
+        for permuted_id, global_expert in enumerate(order):
+            slots[global_expert].append(permuted_id)
+        max_replicas = max(len(items) for items in slots)
+        replica_slots = torch.zeros(
+            (config.num_experts, max_replicas), dtype=torch.long
+        )
+        replica_count = torch.zeros(
+            (config.num_experts,), dtype=torch.long
+        )
+        for global_expert, permuted_ids in enumerate(slots):
+            replica_count[global_expert] = len(permuted_ids)
+            if permuted_ids:
+                replica_slots[global_expert, : len(permuted_ids)] = torch.tensor(
+                    permuted_ids, dtype=torch.long
+                )
+        self.register_buffer(
+            "replica_slots", replica_slots, persistent=True
+        )
+        self.register_buffer(
+            "replica_count", replica_count, persistent=True
         )
         self.register_buffer(
             "up_proj", torch.empty(0, dtype=torch.uint8), persistent=True
@@ -351,31 +623,81 @@ class ErgoRoutedExperts(nn.Module):
                 ).float()
                 self._reference_weights[local_expert] = (w13, w2)
 
+    def dispatch_ids(
+        self, topk_ids: torch.Tensor, positions: torch.Tensor | None
+    ) -> torch.Tensor:
+        """Map logical expert ids to physical EP slot ids."""
+        topk_ids = topk_ids.to(torch.long)
+        if self.uses_physical_dispatch:
+            # SGLang's TopK already produced physical ids (static, dynamic,
+            # or LP dispatch), so the custom Ergo map must not remap them.
+            return topk_ids
+        if (
+            self.replica_slots.shape[1] == 1
+            or os.environ.get("SGLANG_ERGO_EPLB_PRIMARY_ONLY") == "1"
+        ):
+            return self.replica_slots[topk_ids, 0]
+        if positions is None:
+            positions = torch.zeros(
+                topk_ids.shape[0], dtype=torch.long, device=topk_ids.device
+            )
+        positions = positions.reshape(-1, 1).to(torch.long)
+        counts = self.replica_count[topk_ids]
+        choice = (positions + topk_ids) % counts
+        return self.replica_slots[topk_ids, choice]
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
     ) -> torch.Tensor:
-        local_ids = topk_ids - self.local_expert_start
-        valid = (local_ids >= 0) & (local_ids < self.up_proj.shape[0])
-        local_ids = torch.where(
-            valid, local_ids, torch.full_like(local_ids, -1)
-        )
+        if self.uses_physical_dispatch:
+            physical_ids = topk_ids.to(torch.long)
+            local_ids = physical_ids - self.local_expert_start
+            valid = (local_ids >= 0) & (local_ids < self.local_count)
+            local_ids = torch.where(
+                valid, local_ids, torch.full_like(local_ids, -1)
+            )
+        else:
+            safe_ids = topk_ids.clamp_min(0).to(torch.long)
+            local_ids = self.global_to_local[safe_ids]
+            local_ids = torch.where(
+                topk_ids >= 0, local_ids, torch.full_like(local_ids, -1)
+            )
+        return self._forward_local(hidden_states, local_ids, topk_weights)
+
+    def _forward_local(
+        self,
+        hidden_states: torch.Tensor,
+        local_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        *,
+        output_dtype: torch.dtype = torch.float32,
+    ) -> torch.Tensor:
+        """Evaluate experts with rank-local ids (-1 marks a remote slot)."""
+
+        if hidden_states.shape[0] == 0:
+            # DeepEP can legitimately route no tokens to this rank. Avoid
+            # launching zero-sized W4A8 grids; MUSA rejects some of them and
+            # the failure otherwise surfaces later as an async error.
+            return torch.empty(
+                0, hidden_states.shape[-1], dtype=output_dtype,
+                device=hidden_states.device,
+            )
+        local_ids = local_ids.to(torch.int32)
         local_count = self.up_proj.shape[0]
         norm_scale = self.expert_output_norm.scale
         if norm_scale.shape[0] == local_count:
             local_norm_scale = norm_scale
         else:
-            local_norm_scale = norm_scale[
-                self.local_expert_start:self.local_expert_start + local_count
-            ]
+            local_norm_scale = norm_scale[self.local_expert_ids]
         if self.backend == "w4a8":
             from sglang.kernels.ergo_musa_layout import w4a8_expert_forward
 
             return w4a8_expert_forward(
-                hidden_states.float(),
-                local_ids.to(torch.int32),
+                hidden_states,
+                local_ids,
                 topk_weights.float(),
                 self.up_proj,
                 self.up_proj_scale,
@@ -383,6 +705,7 @@ class ErgoRoutedExperts(nn.Module):
                 self.down_proj_scale,
                 local_norm_scale,
                 eps=1e-12,
+                output_dtype=output_dtype,
             )
         if self.backend != "reference":
             raise ValueError(f"unknown Ergo expert backend: {self.backend}")
@@ -390,7 +713,7 @@ class ErgoRoutedExperts(nn.Module):
         output = torch.zeros(tokens, hidden, dtype=torch.float32,
                              device=hidden_states.device)
         for token in range(tokens):
-            for slot in range(topk_ids.shape[1]):
+            for slot in range(local_ids.shape[1]):
                 expert = int(local_ids[token, slot])
                 if expert < 0 or expert >= local_count:
                     continue
@@ -404,10 +727,58 @@ class ErgoRoutedExperts(nn.Module):
                 output[token] += _bf16(normed) * topk_weights[token, slot].float()
         return _bf16(output)
 
+    def forward_packed(
+        self,
+        packed_hidden: torch.Tensor,
+        counts: torch.Tensor,
+        max_routes: int | None = None,
+    ) -> torch.Tensor:
+        """Evaluate DeepEP low-latency packed expert slots."""
+        if self.backend != "w4a8":
+            raise ValueError("packed DeepEP decode requires the w4a8 backend")
+        from sglang.kernels.ergo_musa_layout import (
+            w4a8_packed_expert_forward,
+            w4a8_packed_expert_forward_compact,
+        )
+
+        local_count = self.up_proj.shape[0]
+        norm_scale = self.expert_output_norm.scale
+        if norm_scale.shape[0] == local_count:
+            local_norm_scale = norm_scale
+        else:
+            local_norm_scale = norm_scale[self.local_expert_ids]
+        use_compact = (
+            os.environ.get("SGLANG_ERGO_W4A8_PACKED_COMPACT", "1") == "1"
+            and packed_hidden.shape[1] >= 256
+        )
+        if use_compact:
+            return w4a8_packed_expert_forward_compact(
+                packed_hidden,
+                counts,
+                self.up_proj,
+                self.up_proj_scale,
+                self.down_proj,
+                self.down_proj_scale,
+                local_norm_scale,
+                eps=1e-12,
+                max_routes=max_routes,
+            )
+        return w4a8_packed_expert_forward(
+            packed_hidden,
+            counts,
+            self.up_proj,
+            self.up_proj_scale,
+            self.down_proj,
+            self.down_proj_scale,
+            local_norm_scale,
+            eps=1e-12,
+        )
+
 
 class ErgoMoE(nn.Module):
     def __init__(self, config: ErgoConfig, layer_id: int, prefix: str) -> None:
         super().__init__()
+        self.layer_id = layer_id
         self.gate_kernel = nn.Parameter(
             torch.empty(config.num_experts, config.hidden_size, dtype=torch.bfloat16)
         )
@@ -425,29 +796,242 @@ class ErgoMoE(nn.Module):
             output_format=TopKOutputFormat.STANDARD,
         )
         self.experts = ErgoRoutedExperts(
-            config, os.environ.get("SGLANG_ERGO_EXPERT_BACKEND", "w4a8")
+            config,
+            os.environ.get("SGLANG_ERGO_EXPERT_BACKEND", "w4a8"),
+            layer_id=layer_id,
         )
         self.shared_expert = ErgoSharedExpert(config, add_prefix("shared", prefix))
         self.shared_expert_output_norm = ErgoNormScale(
             (config.hidden_size,), config.rms_norm_eps
         )
+        self._decode_static_dispatch_info = None
+        self._decode_static_dispatch_info_ready = False
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch=None,
+        token_sharded: bool = False,
+        positions: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         if hidden_states.shape[0] == 0:
+            if _sglang_ep_dispatch_algorithm() == "lp":
+                from sglang.srt.eplb.lplb_solver import get_global_lplb_solver
+
+                solver = get_global_lplb_solver(self.layer_id)
+                if solver is not None:
+                    topk = self.topk_router.topk_config.top_k
+                    solver.solve(
+                        torch.empty(
+                            (0, topk),
+                            dtype=torch.int32,
+                            device=hidden_states.device,
+                        )
+                    )
             return hidden_states
-        logits = torch.matmul(
-            hidden_states.float(), self.gate_kernel.float().t()
-        )
-        topk = self.topk_router(hidden_states, logits)
-        routed = self.experts(hidden_states, topk.topk_ids, topk.topk_weights)
-        if self.experts.ep_size > 1:
-            # Correctness-first EP path: every rank evaluates its local experts
-            # for all tokens, then sum the partial routed outputs. DeepEP
-            # dispatch/combine can replace this once it is wired.
+        with _profile_region("ergo_router"):
+            use_router_gemm = (
+                os.environ.get("SGLANG_ERGO_ROUTER_GEMM", "1") == "1"
+                and hidden_states.shape[0] <= 16
+                and hidden_states.dtype == torch.bfloat16
+                and self.gate_kernel.dtype == torch.bfloat16
+            )
+            if use_router_gemm:
+                from sglang.kernels.ergo_musa_ops import router_gemm_shared
+
+                logits = torch.empty(
+                    hidden_states.shape[0],
+                    self.gate_kernel.shape[0],
+                    dtype=torch.float32,
+                    device=hidden_states.device,
+                )
+                router_gemm_shared(hidden_states, self.gate_kernel, logits)
+            else:
+                logits = torch.matmul(
+                    hidden_states.float(), self.gate_kernel.float().t()
+                )
+            use_static_decode_dispatch = (
+                os.environ.get("SGLANG_ERGO_DECODE_STATIC_LP_BYPASS", "1") == "1"
+                and forward_batch is not None
+                and forward_batch.forward_mode.is_decode()
+                and hidden_states.shape[0]
+                <= int(
+                    os.environ.get(
+                        "SGLANG_ERGO_DECODE_STATIC_LP_BYPASS_TOKENS", "8"
+                    )
+                )
+            )
+            if use_static_decode_dispatch:
+                if not self._decode_static_dispatch_info_ready:
+                    self._decode_static_dispatch_info_ready = True
+                    from dataclasses import replace
+
+                    from sglang.srt.eplb.expert_location_dispatch import (
+                        ExpertLocationDispatchInfo,
+                    )
+
+                    info = ExpertLocationDispatchInfo.init_new(self.layer_id)
+                    if info is not None:
+                        primary = info.partial_logical_to_all_physical_map[:, 0]
+                        self._decode_static_dispatch_info = replace(
+                            info,
+                            ep_dispatch_algorithm="static",
+                            partial_logical_to_rank_dispatch_physical_map=(
+                                primary.contiguous()
+                            ),
+                        )
+                if self._decode_static_dispatch_info is not None:
+                    topk = self.topk_router(
+                        hidden_states,
+                        logits,
+                        expert_location_dispatch_info=(
+                            self._decode_static_dispatch_info
+                        ),
+                    )
+                else:
+                    topk = self.topk_router(hidden_states, logits)
+            else:
+                topk = self.topk_router(hidden_states, logits)
+        if token_sharded:
             from sglang.srt.runtime_context import get_parallel
 
-            routed = get_parallel().moe_ep_group.all_reduce(routed)
-        shared = self.shared_expert_output_norm(self.shared_expert(hidden_states))
+            tp_group = get_parallel().tp_group
+            sizes = _token_sizes(
+                positions.shape[0], int(tp_group.world_size)
+            )
+            route_positions = _shard_token_rows(
+                positions, sizes, int(tp_group.rank_in_group)
+            )
+        else:
+            route_positions = positions
+        topk_debug_dir = os.environ.get("SGLANG_ERGO_DEBUG_TOPK_DIR")
+        if topk_debug_dir and forward_batch.forward_mode.is_extend():
+            os.makedirs(topk_debug_dir, exist_ok=True)
+            torch.save(
+                topk.topk_ids.detach().cpu(),
+                os.path.join(
+                    topk_debug_dir,
+                    f"layer{self.layer_id}_rank{torch.distributed.get_rank()}.pt",
+                ),
+            )
+        dispatch_ids = self.experts.dispatch_ids(
+            topk.topk_ids, route_positions
+        )
+        backend = os.environ.get("SGLANG_ERGO_EP_BACKEND", "allreduce").lower()
+        max_decode_tokens = int(
+            os.environ.get("SGLANG_ERGO_DEEPEP_DECODE_MAX_TOKENS", "8")
+        )
+        use_deepep_prefill = (
+            backend == "deepep"
+            and self.experts.ep_size > 1
+            and forward_batch is not None
+            and forward_batch.forward_mode.is_extend()
+        )
+        use_deepep_decode = (
+            backend == "deepep"
+            and self.experts.ep_size > 1
+            and forward_batch is not None
+            and forward_batch.forward_mode.is_decode()
+            and os.environ.get("SGLANG_ERGO_DEEPEP_DECODE", "0") == "1"
+            and hidden_states.shape[0] <= max_decode_tokens
+        )
+        if token_sharded and not use_deepep_prefill:
+            raise RuntimeError(
+                "token-sharded Ergo prefill requires the DeepEP prefill path"
+            )
+        if use_deepep_prefill:
+            if os.environ.get("SGLANG_ERGO_DEEPEP_DECODE", "0") == "1":
+                from sglang.srt.models.ergo_deepep import (
+                    _prefill_max_tokens,
+                    deepep_low_latency_prefill_forward,
+                )
+
+                if token_sharded:
+                    max_tokens_per_rank = max(sizes)
+                else:
+                    max_tokens_per_rank = hidden_states.shape[0]
+                with _profile_region("ergo_deepep_dispatch_combine"):
+                    routed = deepep_low_latency_prefill_forward(
+                        hidden_states,
+                        dispatch_ids,
+                        topk.topk_weights,
+                        self.experts.dispatch_num_experts,
+                        self.experts.forward_packed,
+                        _prefill_max_tokens(),
+                        max_tokens_per_rank=max_tokens_per_rank,
+                    )
+            else:
+                from sglang.srt.models.ergo_deepep import deepep_normal_forward
+
+                with _profile_region("ergo_deepep_dispatch_combine"):
+                    routed = deepep_normal_forward(
+                        hidden_states,
+                        dispatch_ids,
+                        topk.topk_weights,
+                        self.experts.dispatch_num_experts,
+                        self.experts._forward_local,
+                        layer_id=self.layer_id,
+                        tokens_are_sharded=token_sharded,
+                    )
+        elif use_deepep_decode:
+            from sglang.srt.models.ergo_deepep import deepep_low_latency_forward
+
+            with _profile_region("ergo_deepep_dispatch_combine"):
+                routed = deepep_low_latency_forward(
+                    hidden_states,
+                    dispatch_ids,
+                    topk.topk_weights,
+                    self.experts.dispatch_num_experts,
+                    self.experts.forward_packed,
+                    max_decode_tokens,
+                )
+        else:
+            with _profile_region("ergo_routed_experts"):
+                routed = self.experts(
+                    hidden_states, topk.topk_ids, topk.topk_weights
+                )
+            if self.experts.ep_size > 1:
+                # Fallback decode path: every rank evaluates its local experts
+                # for all tokens, then sums the partial outputs.
+                from sglang.srt.runtime_context import get_parallel
+
+                with _profile_region("ergo_ep_allreduce"):
+                    if (
+                        os.environ.get("SGLANG_ERGO_EP_ALLREDUCE_DTYPE", "fp32")
+                        == "bf16"
+                        and routed.dtype == torch.float32
+                    ):
+                        routed = get_parallel().moe_ep_group.all_reduce(
+                            routed.to(torch.bfloat16)
+                        ).float()
+                    else:
+                        routed = get_parallel().moe_ep_group.all_reduce(routed)
+        if (
+            os.environ.get("SGLANG_ERGO_DEBUG_COMPARE_EP") == "1"
+            and use_deepep
+            and not token_sharded
+        ):
+            from sglang.srt.runtime_context import get_parallel
+
+            reference = self.experts(
+                hidden_states, topk.topk_ids, topk.topk_weights
+            )
+            reference = get_parallel().moe_ep_group.all_reduce(reference)
+            if torch.distributed.get_rank() == 0:
+                diff = (routed - reference).abs().max().item()
+                print(
+                    f"ERGO_EP_COMPARE layer={self.layer_id} "
+                    f"max_diff={diff}",
+                    flush=True,
+                )
+        with _profile_region("ergo_shared_expert"):
+            if token_sharded:
+                shared = _token_sharded_mlp(
+                    self.shared_expert, hidden_states, sizes, tp_group
+                )
+            else:
+                shared = self.shared_expert(hidden_states)
+            shared = self.shared_expert_output_norm(shared)
         return _bf16(shared + routed)
 
 
@@ -470,14 +1054,97 @@ class ErgoBlock(nn.Module):
         self.post_ffn_norm = ErgoRMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_ffn_residual = ErgoResidual(config.hidden_size)
 
-    def forward(self, residual, attention_input, positions, forward_batch, next_norm):
-        attention_output = self.attention(attention_input, positions, forward_batch)
-        attention_branch = self.post_attention_norm(attention_output)
-        residual = self.post_attention_residual(attention_branch, residual)
-        ffn_input = self.ffn_norm(residual).to(attention_input.dtype)
-        ffn_output = self.feed_forward(ffn_input)
-        ffn_branch = self.post_ffn_norm(ffn_output)
-        residual = self.post_ffn_residual(ffn_branch, residual)
+    def forward(
+        self,
+        residual,
+        attention_input,
+        positions,
+        forward_batch,
+        next_norm,
+        token_sharded=False,
+    ):
+        if token_sharded:
+            from sglang.srt.runtime_context import get_parallel
+
+            tp_group = get_parallel().tp_group
+            sizes = _token_sizes(
+                positions.shape[0], int(tp_group.world_size)
+            )
+            attention_input = _gather_token_rows(
+                attention_input, sizes, tp_group
+            )
+
+        def _full_rows(value):
+            if not token_sharded:
+                return value
+            return _gather_token_rows(value, sizes, tp_group)
+
+        with _profile_region("ergo_attention"):
+            attention_output = self.attention(
+                attention_input,
+                positions,
+                forward_batch,
+                token_sharded=token_sharded,
+            )
+        block_debug_dir = os.environ.get("SGLANG_ERGO_DEBUG_BLOCK_DIR")
+        if (
+            block_debug_dir
+            and self.attention.layer_id == 0
+            and forward_batch.forward_mode.is_extend()
+        ):
+            full_attention_output = _full_rows(attention_output)
+            if torch.distributed.get_rank() == 0:
+                os.makedirs(block_debug_dir, exist_ok=True)
+                torch.save(
+                    {
+                        "attention_input": attention_input.detach()
+                        .float()
+                        .cpu(),
+                        "attention_output": full_attention_output.detach()
+                        .float()
+                        .cpu(),
+                    },
+                    os.path.join(block_debug_dir, "attention.pt"),
+                )
+        with _profile_region("ergo_attention_residual"):
+            attention_branch = self.post_attention_norm(attention_output)
+            residual = self.post_attention_residual(attention_branch, residual)
+        with _profile_region("ergo_ffn"):
+            ffn_input = self.ffn_norm(residual).to(attention_input.dtype)
+            if isinstance(self.feed_forward, ErgoMoE):
+                ffn_output = self.feed_forward(
+                    ffn_input,
+                    forward_batch=forward_batch,
+                    token_sharded=token_sharded,
+                    positions=positions,
+                )
+            elif token_sharded:
+                ffn_output = _token_sharded_mlp(
+                    self.feed_forward, ffn_input, sizes, tp_group
+                )
+            else:
+                ffn_output = self.feed_forward(ffn_input)
+            if (
+                block_debug_dir
+                and self.attention.layer_id == 0
+                and forward_batch.forward_mode.is_extend()
+            ):
+                full_ffn_input = _full_rows(ffn_input)
+                full_ffn_output = _full_rows(ffn_output)
+                if torch.distributed.get_rank() == 0:
+                    torch.save(
+                        {
+                            "ffn_input": full_ffn_input.detach()
+                            .float()
+                            .cpu(),
+                            "ffn_output": full_ffn_output.detach()
+                            .float()
+                            .cpu(),
+                        },
+                        os.path.join(block_debug_dir, "ffn.pt"),
+                    )
+            ffn_branch = self.post_ffn_norm(ffn_output)
+            residual = self.post_ffn_residual(ffn_branch, residual)
         return residual, next_norm(residual).to(attention_input.dtype)
 
 
@@ -496,6 +1163,7 @@ class ErgoModel(nn.Module):
             for layer_id in range(config.num_hidden_layers)
         )
         self.norm = ErgoRMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.layers_to_capture: list[int] = []
 
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
         residual = (
@@ -503,16 +1171,73 @@ class ErgoModel(nn.Module):
             if input_embeds is None
             else input_embeds
         ).float()
+        total_tokens = residual.shape[0]
+        token_sharded = _use_token_sharded_prefill(forward_batch)
+        tp_group = None
+        sizes = None
+        if token_sharded:
+            from sglang.srt.runtime_context import get_parallel
+
+            tp_group = get_parallel().tp_group
+            if total_tokens < int(tp_group.world_size):
+                token_sharded = False
+        if token_sharded:
+            sizes = _token_sizes(total_tokens, int(tp_group.world_size))
+            residual = _shard_token_rows(
+                residual, sizes, int(tp_group.rank_in_group)
+            )
         hidden = self.layers[0].attention_norm(residual).to(self.compute_dtype)
+        dump_dir = os.environ.get("SGLANG_ERGO_DEBUG_HIDDEN_DIR")
+        if dump_dir and not forward_batch.forward_mode.is_extend():
+            dump_dir = None
+        if dump_dir:
+            os.makedirs(dump_dir, exist_ok=True)
+        aux_hidden_states = AuxHiddenStateList()
         for index, layer in enumerate(self.layers):
             next_norm = (
                 self.layers[index + 1].attention_norm
                 if index + 1 < len(self.layers)
                 else self.norm
             )
-            residual, hidden = layer(
-                residual, hidden, positions, forward_batch, next_norm
-            )
+            with _profile_region(f"ergo_layer_{index}"):
+                residual, hidden = layer(
+                    residual,
+                    hidden,
+                    positions,
+                    forward_batch,
+                    next_norm,
+                    token_sharded=token_sharded,
+                )
+            if dump_dir:
+                dump_residual = residual
+                dump_hidden = hidden
+                if token_sharded:
+                    dump_residual = _gather_token_rows(
+                        dump_residual, sizes, tp_group
+                    )
+                    dump_hidden = _gather_token_rows(
+                        dump_hidden, sizes, tp_group
+                    )
+                if torch.distributed.get_rank() == 0:
+                    torch.save(
+                        {
+                            "residual": dump_residual.detach().float().cpu(),
+                            "hidden": dump_hidden.detach().float().cpu(),
+                        },
+                        os.path.join(dump_dir, f"layer{index}.pt"),
+                    )
+            if index in self.layers_to_capture:
+                # DSpark consumes the residual stream after the selected
+                # layers (HF-style hidden states), not the next layer's
+                # normalized input. The draft fc is BF16.
+                captured = residual
+                if token_sharded:
+                    captured = _gather_token_rows(captured, sizes, tp_group)
+                aux_hidden_states.capture(captured.to(self.compute_dtype))
+        if token_sharded:
+            hidden = _gather_token_rows(hidden, sizes, tp_group)
+        if self.layers_to_capture:
+            return hidden, aux_hidden_states
         return hidden
 
 
@@ -527,6 +1252,21 @@ class ErgoForCausalLM(nn.Module):
             prefix=add_prefix("lm_head", prefix),
         )
         self.logits_processor = LogitsProcessor(config)
+        self.capture_aux_hidden_states = False
+
+    def set_dspark_layers_to_capture(self, layer_ids: list[int]) -> None:
+        if layer_ids is None:
+            raise ValueError("DSPARK requires explicit target layer ids.")
+        ids = sorted({int(layer_id) for layer_id in layer_ids})
+        if not ids:
+            raise ValueError("DSPARK requires at least one target layer id.")
+        if ids[0] < 0 or ids[-1] >= self.config.num_hidden_layers:
+            raise ValueError(
+                f"DSPARK target layer ids {ids} are outside "
+                f"[0, {self.config.num_hidden_layers})."
+            )
+        self.model.layers_to_capture = ids
+        self.capture_aux_hidden_states = True
 
     def forward(
         self,
@@ -536,7 +1276,26 @@ class ErgoForCausalLM(nn.Module):
         input_embeds: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         hidden = self.model(input_ids, positions, forward_batch, input_embeds)
-        return self.logits_processor(input_ids, hidden, self.lm_head, forward_batch)
+        aux_hidden_states = None
+        if self.capture_aux_hidden_states:
+            hidden, aux_hidden_states = hidden
+        return self.logits_processor(
+            input_ids,
+            hidden,
+            self.lm_head,
+            forward_batch,
+            aux_hidden_states=aux_hidden_states,
+        )
+
+    @classmethod
+    def get_model_config_for_expert_location(cls, config):
+        from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
+
+        return ModelConfigForExpertLocation(
+            num_layers=config.num_hidden_layers,
+            num_logical_experts=config.num_experts,
+            num_groups=None,
+        )
 
     def get_input_embeddings(self) -> nn.Module:
         return self.model.tok_embeddings
@@ -568,6 +1327,26 @@ class ErgoForCausalLM(nn.Module):
                 module.refresh_coefficients()
             elif isinstance(module, ErgoRoutedExperts):
                 module.prepare_experts()
+        if os.environ.get("SGLANG_ERGO_EP_BACKEND", "").lower() == "deepep":
+            from sglang.srt.runtime_context import get_parallel
+
+            if int(getattr(get_parallel(), "moe_ep_size", 1)) > 1:
+                from sglang.srt.models.ergo_deepep import prebuild_normal_buffer
+
+                num_experts = next(
+                    module.experts.dispatch_num_experts
+                    for module in self.modules()
+                    if isinstance(module, ErgoMoE)
+                )
+                prebuild_normal_buffer(
+                    self.config.hidden_size,
+                    num_experts=num_experts,
+                    max_tokens=int(
+                        os.environ.get(
+                            "SGLANG_ERGO_DEEPEP_DECODE_MAX_TOKENS", "8"
+                        )
+                    ),
+                )
 
     @staticmethod
     def _load_qkv_weight(module: nn.Module, tensor: torch.Tensor) -> None:
@@ -614,13 +1393,14 @@ class ErgoForCausalLM(nn.Module):
             return
         moe = block.feed_forward
         if leaf in ("up_proj", "up_proj_scale", "down_proj", "down_proj_scale"):
-            experts_per_rank = (
-                moe.experts.up_proj.shape[0]
-                if moe.experts.up_proj.numel()
-                else tensor.shape[0] // max(1, moe.experts.ep_size)
-            )
-            start = moe.experts.ep_rank * experts_per_rank
-            tensor = tensor[start:start + experts_per_rank]
+            local_ids = moe.experts.local_expert_ids.detach().cpu()
+            if tensor.shape[0] == moe.experts.num_experts:
+                tensor = tensor[local_ids]
+            elif tensor.shape[0] != local_ids.numel():
+                raise ValueError(
+                    f"unexpected expert tensor width {tensor.shape[0]} for "
+                    f"{name}; local slots={local_ids.numel()}"
+                )
             buffer = getattr(moe.experts, leaf)
             if buffer.numel() == 0:
                 buffer = torch.empty_like(tensor, device=moe.gate_kernel.device)

@@ -48,6 +48,7 @@ _LPLB_SUPPORTED_MODEL_ARCHS: frozenset[str] = frozenset(
         "MistralLarge3ForCausalLMEagle",
         "Glm4MoeLiteForCausalLM",
         "GlmMoeDsaForCausalLM",
+        "ErgoForCausalLM",
     }
 )
 
@@ -277,9 +278,10 @@ class LPLBSolver:
         """Three fused kernel launches replace ~14 torch ops.
 
         Pipeline: prep_lp_inputs → solve_ipm → extract_log2phy_prob.
-        The kernels are selected per platform (CUDA JIT or Ascend NPU Triton).
-        The prep/post kernels write into pre-allocated buffers; the IPM kernel
-        writes the pre-allocated ``_x`` and returns it.
+        The kernels are selected per platform (CUDA JIT, Ascend NPU Triton,
+        or native MUSA C++/MUTLASS).  The prep/post kernels write into
+        pre-allocated buffers; the IPM kernel writes the pre-allocated ``_x``
+        and returns it.
         Raises if no backend is available.
         """
         from sglang.srt.eplb.lplb_backend import get_lplb_backend

@@ -3,8 +3,10 @@
 CUDA uses the fused JIT kernels in :mod:`sglang.kernels.ops.lplb.cuda_solver`
 (Hopper+); Ascend NPU uses the registered Triton-Ascend operators in
 ``sgl_kernel_npu.operators.moe.lplb``, adapted by
-:mod:`sglang.srt.hardware_backend.npu.lplb.npu_solver`.  Both backends expose
-the same ``prep_lp_inputs`` / ``solve_ipm`` / ``extract_log2phy_prob`` /
+:mod:`sglang.srt.hardware_backend.npu.lplb.npu_solver`; MUSA uses the native
+MUSA C++/MUTLASS extension in ``sglang/kernels/csrc/lplb_musa`` through
+:mod:`sglang.kernels.ops.lplb.musa_solver`.  All backends expose the same
+``prep_lp_inputs`` / ``solve_ipm`` / ``extract_log2phy_prob`` /
 ``dispatch_probability`` surface, so callers select one here and stay free of
 platform branches.
 """
@@ -17,11 +19,17 @@ from typing import Callable
 def get_lplb_backend():
     """Return the LPLB kernel module for the current device."""
     from sglang.srt.utils import is_npu
+    from sglang.srt.utils.device import is_musa
 
     if is_npu():
         from sglang.srt.hardware_backend.npu.lplb import npu_solver
 
         return npu_solver
+
+    if is_musa():
+        from sglang.kernels.ops.lplb import musa_solver
+
+        return musa_solver
 
     from sglang.kernels.ops.lplb import cuda_solver
 
@@ -31,11 +39,17 @@ def get_lplb_backend():
 def get_lplb_warmup() -> Callable:
     """Return the platform's ``warmup(nc, nv, num_iters, device)`` callable."""
     from sglang.srt.utils import is_npu
+    from sglang.srt.utils.device import is_musa
 
     if is_npu():
         from sglang.srt.hardware_backend.npu.lplb import npu_solver
 
         return npu_solver.warmup
+
+    if is_musa():
+        from sglang.kernels.ops.lplb import musa_solver
+
+        return musa_solver.warmup
 
     from sglang.kernels.ops.lplb.torch_solver import warmup
 

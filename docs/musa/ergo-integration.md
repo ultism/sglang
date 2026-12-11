@@ -129,3 +129,284 @@
   在新容器里装齐依赖，不能拿 GLM 补丁环境直接当验证环境。
 - 大体积权重转换只能在远端机器/容器内进行；本地只保留脚本、文档和
   小型摘要。
+
+## 2026-12-11 追加：token-sharded Reduce-Scatter 与 MUSA LPLB
+
+- Prefill A2A EP 已从“AllReduce 后切片 + AllGather”改为 token-sharded
+  数据流：attention 前 AllGather 完整序列，`wo` 后 Reduce-Scatter；
+  dense/shared MLP 与 routed MoE 都保持 token shard；DeepEP combine 后
+  不再 AllGather。等长分片走 FP32 `reduce_scatter_tensor`，非整除长度
+  暂用 AllReduce+slice 保证正确性（MUSA 变长 reduce-scatter 会挂）。
+- 138/139 上用逐层路由统计验证了 EP 负载不均：原实现每层最慢 W4A8
+  合计约 28.38 s，17 slots/rank 的 `deepseek` EPLB 布局仿真约 11.15 s。
+  RS + 该布局已跑通，8K salted case 约 16.5 s（旧路径约 33.8 s）。
+- LPLB 求解器新增原生 MUSA C++/MUTLASS backend：
+  `python/sglang/kernels/csrc/lplb_musa/`（`TORCH_LIBRARY`，无 pybind）
+  与 `python/sglang/kernels/ops/lplb/musa_solver.py`。接口与 CUDA/NPU
+  一致：`prep_lp_inputs`、`solve_ipm`、`extract_log2phy_prob`、
+  `dispatch_probability`，无 CUDA JIT、无 TileLang、无 torch fallback。
+  IPM 使用单 CTA 256 线程；Cholesky 块并行、三角求解 warp 归约；
+  常见 NC/NV 形状用模板实例化，prep/post 并行且 `phy_prob` 放全局
+  workspace。早期 TileLang 版在大尺寸 `T.Parallel` 上触发 MUSA 编译器
+  内存膨胀，已弃用。
+- 求解器已对拍 SGLang 的 torch LPLB reference：4 专家小形状概率误差
+  约 `2e-5` 以内；256 专家/272 物理槽/16 EP 的真实布局抽样误差约
+  `3e-5`（随机压力 case 最大约 `5.7e-4`，与 LU reference 的分解差异）。
+  `dispatch_probability` 对相同随机数逐项一致。原生 MUSA 版真实布局
+  单次 `prep+IPM+post` 约 0.9 ms。测试位于
+  `test/registered/musa/test_lplb_musa.py`。
+- Ergo 已接入 SGLang EPLB metadata 的 physical dispatch（static/dynamic/lp）：
+  TopK 输出的 physical expert id 不再被自定义 map 二次映射；decode
+  all-reduce 路径按 physical id 选本地专家。空 token rank 在 LP 模式下
+  仍参与 solver all-reduce。该路径尚未在双机服务上做端到端复测。
+- 138/139 当前服务仍使用环境变量自定义 map：
+  `SGLANG_ERGO_EPLB_MAP=/overlay/eplb_map_slots17_deepseek.json`，
+  并带 `SGLANG_ERGO_BLOCK_PROFILE=1` 和 `SGLANG_ERGO_DEBUG_DEEPEP=1`；
+  正式复测前需清掉 debug 环境。
+
+### LP 动态调度端到端验证
+
+138/139 已用以下关键参数启动 LP 版本：
+
+```bash
+--moe-a2a-backend deepep
+--disable-attn-tp-gather
+--ep-num-redundant-experts 16
+--init-expert-location /overlay/eplb_map17_sglang.json
+--ep-dispatch-algorithm lp
+```
+
+其中 `--moe-a2a-backend deepep` 是 LP 的上游门禁要求；
+`--disable-attn-tp-gather` 避免 decode graph 按 TP16 对齐后把
+`max_running_requests=8` 的捕获桶全部过滤掉。Ergo 自己管理
+attention/SP 的 gather，不依赖上游 gathered buffer。
+
+验证结果：
+
+- `full_smoke_test.py` 与 `full_stress_test.py` 全部通过；8 并发、
+  4096/8000 token、decode 均正常。
+- 独立 salt 的冷 8K prefill（1 token 输出）约 16.2 s；冷 80K
+  prefill 约 187.6 s；8K prefill + 128 token decode 约 100.9 s。
+- 服务进程当前只保留 `SGLANG_ERGO_A2A_TOKEN_SHARD=1`、
+  `SGLANG_ERGO_SP_RS_FP32=1`、`SGLANG_ERGO_EP_BACKEND=deepep`、
+  `SGLANG_ERGO_EXPERT_BACKEND=w4a8`，无 block-profile/debug 环境变量。
+- 启动脚本与通用 EPLB map 位于
+  `/tmp/opencode/start_ergo_lplb_full138_server.sh`、
+  `/tmp/opencode/run_ergo_lplb_full_container.sh` 和
+  `/tmp/opencode/ergo-deepep-full-overlay/eplb_map17_sglang.json`。
+
+### 原生 MUSA/MUTLASS LPLB 复测
+
+TileLang 版虽然数值正确，但 MUSA 编译器对大尺寸并行/动态 shared-memory
+索引存在病态编译，且串行 post 有明显开销。最终实现已改为
+`python/sglang/kernels/csrc/lplb_musa/` 下的原生 MUSA C++ 扩展：
+
+- `TORCH_LIBRARY(lplb_musa)`，Python 侧通过 `torch.ops.lplb_musa.*`
+  调用；无 pybind、无 TileLang、无 torch fallback。
+- 使用 MUTLASS 工具链和 `mutlass::fast_max` / `mutlass::ceil_div`；
+  小矩阵 Cholesky/三角求解按 LPLB 形状定制，不硬套大 GEMM 模板。
+- IPM 对常见 `NC=22..32, NV=NC+18` 做模板实例化，其他形状保留动态
+  kernel。真实 padded 形状 `prep+IPM+post` 约 0.9 ms。
+- 构建：`python/sglang/kernels/csrc/lplb_musa/build.sh`，产物
+  `python/sglang/kernels/sglang_lplb_musa_ops.cpython-*.so`。
+
+138/139 已切到原生版本并复测通过：
+
+- `full_smoke_test.py`、`full_stress_test.py` 全部通过；8 并发从
+  TileLang 版的约 19.0 s 降到约 15.3 s。
+- 独立 salt 的 8K prefill + 128 token decode 从约 100.9 s 降到约
+  80.4 s；冷 80K prefill 约 184.6 s。
+- 服务进程当前无 TileLang 依赖、无 block-profile/debug 环境变量。
+
+### W4A8 小 M decode / pair-M 内核优化
+
+在不改权重格式、不增加显存占用的前提下，优化了 M16/N64 与 pair-M
+两条 W4A8 路径：
+
+- `w4a8_grouped_m16_n64.cuh`：每个 packed 字节包含两个相邻 K 元素，
+  改为只读取一次并同时写回两个 FP8 值，避免重复 load/解码；
+  E2M1→E4M3 改为位精确的整数映射，替代每元素 16 项表查找。
+- `w4a8_grouped_m16_pair_m.cuh`：同步使用上述成对解码。
+- `ergo_ops.mu` 的两个 `TORCH_LIBRARY` 入口改为直接 launch kernel。
+  原先套一层 host launch helper 时，MUSA graph replay 会漏掉写入
+  （decode 输出为 0，prefill 形状甚至可能非法访存）；直接 launch 后
+  `tokens=1..512` 的 eager/graph 对拍全部为 0。
+- decode 任务表上界按 top-k 不重复专家的性质从
+  `ceil(tokens*topk/16)` 改为 `ceil(tokens/16)`，避免无意义的哨兵 CTA。
+
+138 上隔离 W4A8 完整路径（17 个本地专家、hidden 8192、intermediate
+4096、随机 packed 权重）的实测：
+
+| tokens | 优化前 | 优化后 |
+| --- | --- | --- |
+| 1 | 7.01 ms | 4.79 ms |
+| 8 | 13.57 ms | 8.71 ms |
+| 16 | 13.83 ms | 8.93 ms |
+| 512（pair-M） | 125.3 ms | 81.9 ms |
+
+其中 `tokens<128` 走 M16/N64，`tokens>=128` 走 pair-M；两者输出
+逐位一致。图回放测试覆盖 `1/2/4/8/16/33/88/127/128/256/512`，
+`diff=0` 且 NaN 分布一致。
+
+曾评估“一次性解包 FP8 权重缓存”：单 kernel 可快约 1.45×，但 63 层、
+每 rank 17 个本地专家时，额外 FP8 副本约需 **72 GB/rank**，不可部署；
+该方案已回退，保留 FP4 在线解码。
+
+### 138/139 双机端到端复测
+
+使用同一套 `ergo-deepep-full` 启动脚本，在 138/139 上以双机
+TP16/EP16、FP8 KV、1M context、LP 动态调度启动完整服务；kernel
+source 与 `ergo_musa_layout.py` 来自本次优化版本。两节点均成功捕获
+`bs=[1,2,4,8]` decode graph。
+
+结果：
+
+- `tools/ergo/full_smoke_test.py`：completion/chat 全部通过。
+- `tools/ergo/full_stress_test.py`：8 并发短请求全部通过，单请求约
+  **11.74 s**（此前原生 LPLB 版本约 15.3 s）；4096/8000 token
+  长上下文用例通过。
+- `tools/ergo/mixed_workload_test.py`：decode 期间插入 8K prefill 和
+  两个短请求，全部通过；其中 8K prefill 约 **3.78 s**。
+- 冷 8K prefill + 1 token：约 **10.34 s**，`cached_tokens=0`。
+- 冷 8K prefill + 128 token decode：约 **58.71 s**，
+  `cached_tokens=0`；此前记录约 80.4 s，约 **1.37×**。
+- 单请求 256 token decode：约 **97.2 s**（2.63 token/s）。
+- 8 并发、每请求 128 token decode：墙钟约 **56.44 s**，1024 个
+  completion token 聚合约 **18.14 token/s**。
+
+上述冷长请求使用独立随机 token 序列并设置 `ignore_eos=true`，避免
+radix cache 命中和提前停止；服务日志未出现运行时 error/timeout。
+
+### decode 二阶段：LP 旁路、精确 router GEMM 与 K-split W4A8
+
+在上一轮 W4A8 成对解码基础上，继续针对真实 decode profile 优化。
+优化前 138/139 上单请求约 2.63 token/s，8 并发聚合约 18.14 token/s。
+
+**1. decode 静态专家映射，绕过 LPLB 求解**
+
+LP 动态调度每个 MoE 层都要做一次 count all-reduce，再运行 IPM 求解。
+对 decode 小 batch，直接从 `logical_to_all_physical_map[:, 0]` 构造
+rank-invariant 的静态 physical map；prefill 仍走 LP。该映射只改变物理
+副本，逻辑专家权重一致，确定性输出不变。
+
+- 环境变量：`SGLANG_ERGO_DECODE_STATIC_LP_BYPASS`（默认 1）。
+- 作用范围：`SGLANG_ERGO_DECODE_STATIC_LP_BYPASS_TOKENS`（默认 8）。
+- bs=1 时省掉每层 LP count all-reduce 和 IPM/prep/post/dispatch。
+
+**2. 位精确的小 M router GEMM**
+
+原 router 使用 `hidden.float() @ gate_kernel.float().t()`，MUSA 上落到
+128×128 FP32 SGEMM；decode M=1 时几乎整块计算被浪费，同时每层还要把
+BF16 gate 转成 FP32。
+
+新增 `router_gemm.cuh`：
+
+- 一个 CTA 负责一个 expert row，BF16 权重合并加载到 shared memory。
+- 每个 token 一个线程，按 K 顺序累加，结果与原 FP32 GEMM **逐位一致**。
+- 不使用 BF16 tensor-core 近似，避免改变 top-k 路由和生成结果。
+- `tokens<=16` 启用，其他形状回退原路径。
+
+**3. W4A8 K-split decode kernel**
+
+单个活跃专家的 W13 只有 64 个 CTA、K 向串行 256 轮，延迟高。新增
+`w4a8_grouped_m16_n64_ksplit.cuh`：
+
+- 每个 CTA 计算连续 K 区间，partial 写入独立 plane，再归并。
+- W13 在 `tokens<=2` 用 8 split，其余 decode 用 4 split；W2 用 4 split。
+- 归并只处理 `counts[expert]` 有效行，partial 无需清零，也不读取无效行。
+- `tokens<=16` 启用；prefill 仍走 pair-M。
+- 隔离单专家 W13：约 **1.44 ms → 0.26 ms**；W2：约 **0.74 ms → 0.27 ms**。
+
+同时验证并否决了 dual-N64、SIMT GEMV、活跃专家压缩和 BF16 EP
+all-reduce：前三者更慢或收益不稳定，BF16 all-reduce 在最终版本上反而
+使 8 并发聚合从 29.86 降到 28.96 token/s，因此保留 FP32 all-reduce。
+
+### 最终 decode 端到端结果
+
+138/139 双机 TP16/EP16、FP8 KV、1M context：
+
+| 指标 | 优化前 | 最终 |
+| --- | --- | --- |
+| 单请求 decode | 2.63 token/s | **5.61 token/s** |
+| 8 并发、各 128 token 聚合 | 18.14 token/s | **29.86 token/s** |
+| 冷 8K prefill + 128 decode | 约 80.4 s | **33.39 s** |
+| `full_stress_test.py` 8 并发短请求 | 约 15.3 s | **7.57 s** |
+
+确定性 completion/chat 输出与优化前一致；smoke、stress、mixed workload
+全部通过。冷长请求使用独立随机 token 序列并设置 `ignore_eos=true`，
+`cached_tokens=0`。
+
+### decode 三阶段：DeepEP low-latency dispatch/combine，移除 EP all-reduce
+
+上一阶段的 5.61 token/s 仍走 correctness-first 的 FP32 EP all-reduce。
+本阶段把 decode 的 MoE 通信替换为 DeepEP low-latency dispatch/combine，
+并保持 prefill 可用。
+
+**运行时约束与踩坑**
+
+- MUSA DeepEP 的 normal internode dispatch 不能在
+  `low_latency_mode=True` 的 buffer 上运行：无论 QP=17 还是 20，
+  normal notify/dispatch 都会非法访存；同一进程再创建第二个 Buffer
+  也会在 `nvshmem_rank == internode::init(...)` 断言失败。因此不能
+  “normal prefill 一个 buffer、low-latency decode 另一个 buffer”，
+  也不能在 low-latency buffer 上直接跑 normal prefill。
+- low-latency 的 `num_qps_per_rank` 必须等于本地专家数
+  `num_experts / world = 272 / 16 = 17`。QP=20 会非法访存或挂死。
+  `allow_nvlink_for_low_latency_mode=True` 可让节点内走 MTLink/P2P、
+  跨节点走 RDMA；16-rank 隔离测试中 dispatch+combine 从约
+  1.31 ms/层降到约 0.74 ms/层。
+- low-latency buffer 只需 RDMA 分配，`num_nvl_bytes=0`；按
+  `max(decode_tokens, prefill_tokens)` 计算
+  `get_low_latency_rdma_size_hint`。当前 prefill 分块 128 token/rank，
+  buffer 约 2.14 GiB。
+- 全 False mask 的 MUSA 布尔索引会卡死/触发 MUDNN 异常；compact 路径
+  改为固定形状 gather/scatter kernel，或至少用
+  `nonzero + index_select` 并处理零有效行。compact 容量必须按
+  `world × tokens × topk` 计算，不能只按本 rank 的 token 数。
+- 首次 compact/W4A8 形状可能触发约 3 s 的 kernel 加载/JIT；稳态计时
+  必须排除首轮。容器 cache 挂载为 `/tmp/ergo_full_cache:/root/.cache`，
+  但该目录仍是临时路径，后续应换成持久目录。
+
+**最终数据流**
+
+- Prefill：token-sharded low-latency dispatch/combine，按
+  `SGLANG_ERGO_DEEPEP_PREFILL_MAX_TOKENS=128` 分块。本地专家用
+  fixed-shape compact gather/scatter + pair-M W4A8，避免对
+  `[17, 2048, 8192]` 全量 padding 计算；空 compact 行直接返回。
+- Decode：token-sharded low-latency dispatch/combine。每个 EP rank
+  只 source `ceil(tokens/world)` 个 token（当前 decode batch ≤8，
+  即每 rank 1 个），combine 后 all-gather 恢复完整 batch。这样避免
+  16 个 rank 重复 dispatch 同一 batch 造成的 16× 专家计算。
+  本地专家走 masked packed W4A8（只计算 `counts[e]` 有效行）+ K-split。
+- Decode graph 捕获 `bs=[1,2,4,8]`，graph 内含 LL dispatch/combine、
+  masked W4A8 和 all-gather；graph 重放与 eager 输出逐位一致。
+  由于 token-sharded 后 packed 槽位从 128 降到 16，decode graph
+  显存从约 0.86 GB 降到约 0.23 GB。
+
+**138/139 端到端结果**
+
+| 指标 | 结果 |
+| --- | --- |
+| 单请求 64-token decode | **5.20 token/s**（TTFT 约 1.45 s） |
+| 8 并发、各 128 token | **28.65 token/s** 聚合，墙钟 35.75 s |
+| 冷 8K prefill + 128 decode | **39.39 s**，`cached_tokens=0` |
+| `full_stress_test.py` 8 并发短请求 | 8.94 s，全部通过 |
+| `full_stress_test.py` 4096/8000 token | 10.30 s / 9.16 s，全部通过 |
+| `mixed_workload_test.py` | 8K prefill 约 3.18 s，全部通过 |
+
+与上一阶段 FP32 EP all-reduce 的 5.61 token/s、29.86 token/s 相比，
+单请求和 8 并发聚合分别保留约 93% 和 96% 的吞吐，同时 EP all-reduce
+已完全移除。smoke、stress、mixed workload 全部通过；服务日志无
+运行时 error/timeout。
+
+曾尝试 compact 布局的 K-split 归并（按 compact offsets 归并 partial），
+但 decode 实测约 9.8 ms/层，慢于 masked packed 路径的约 7.9 ms/层；
+该实验代码已移除，保留 masked K-split。
+
+### 当前遗留
+
+- KV pool 当前约 1,020,416 tokens，低于
+  `--context-length 1048576`；完整 1M 单请求仍需提高
+  `--mem-fraction-static` 或释放更多显存后再验收。
+- DSpark 的 MUSA 支持仍待端到端生成验证；动态 EPLB rebalance
+  尚未接入。`
