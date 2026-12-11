@@ -671,8 +671,9 @@ class DSparkDraftMixin:
     def forward_embed(self, input_ids: torch.Tensor) -> torch.Tensor:
         # Embeds with the shared target embedding INSIDE the draft graph
         # (the runner skips the eager input_embeds staging when the draft
-        # model exposes forward_embed).
-        return self.embed_tokens(input_ids)
+        # model exposes forward_embed). Targets such as Ergo keep FP32
+        # embeddings while the draft computes in BF16.
+        return self.embed_tokens(input_ids).to(self.fc.weight.dtype)
 
     def compute_base_logits(
         self, hidden: torch.Tensor
@@ -837,6 +838,11 @@ class DSparkDraftMixin:
     def _build_fused_kv_write_bundle(self, pool) -> Optional[FusedKvWriteBundle]:
         layers = list(self.layers)
         if not layers or _has_mla_layers(layers):
+            return None
+        # The fused writer hard-codes BF16 K/V pointers. FP8 pools use the
+        # generic per-layer store path, which casts through the pool dtype and
+        # still feeds the native FP8 FA3 attention kernels.
+        if getattr(pool, "dtype", None) != torch.bfloat16:
             return None
         weights = []
         for layer in layers:

@@ -697,7 +697,9 @@ class DraftBlockProposer:
         draft_input_embeds: Optional[torch.Tensor] = None
         if not draft_owns_embed:
             noise_embedding = embed_module(draft_block_ids)
-            draft_input_embeds = noise_embedding.view(-1, noise_embedding.shape[-1])
+            draft_input_embeds = noise_embedding.to(
+                self.draft_model_runner.dtype
+            ).view(-1, noise_embedding.shape[-1])
 
         if not self.draft_model_runner.attn_backend.needs_cpu_seq_lens:
             draft_seq_lens_cpu = None
