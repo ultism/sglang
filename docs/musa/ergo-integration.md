@@ -444,6 +444,42 @@ stress 和 8K 长输入全部通过；单请求 64-token decode 5.10 token/s，
 `--context-length 1048576`；最终 800K 配置的 KV pool 更大，容量
 不受影响。
 
+### LL dispatch/combine 隔离分析：主要是等 rank，不是搬数据
+
+利用已有 dump 做了单算子复放：`topk_rs` / `topk_ar` 是 513-token
+真实 prefill 的 topk，配合 `eplb_map_slots17_deepseek.json` 还原
+physical expert id；16 rank 直接调用 low-latency dispatch/combine，
+本地专家用零输出占位，分别测试 bs=1/8、layer 1/18/63 和均匀路由
+对照。原始 tensor 均留在远端。
+
+纯 kernel 时间很短：
+
+| 模式 | Dispatch | Combine |
+| --- | --- | --- |
+| bs=1，真实/均匀路由 | 约 0.18–0.20 ms | 约 0.25–0.30 ms |
+| bs=8，真实/均匀路由 | 约 0.18–0.22 ms | 约 0.30–0.35 ms |
+
+真实路由与均匀路由的 combine 时间接近，说明 combine kernel 本身
+对专家冷热不敏感。完整 decode trace 中 combine 平均约 0.80 ms/层，
+rank0 在 bs=1/8 下分别约 0.99/1.18 ms/层；也就是说每层约
+0.5–0.8 ms 是在等其他 rank。dispatch 在 rank0 基本等于纯 kernel，
+但部分 rank 会到约 0.48 ms/层，也存在等待。
+
+按层对齐 16 rank 的 W4A8 与 combine 时间，相关系数为 **-0.664**，
+拟合关系约为 `combine_ms = 1.117 - 1.026 × w4a8_ms`：本地专家算得
+越多的 rank，combine 等得越少，呈典型 barrier 特征。根因是整网
+rank 到达偏差，不是 combine 的归并算法。
+
+已有 topk 还显示真实路由不均：257 个 token 的半 batch 中，layer18
+只用到 113 个专家，最热专家 246 条 route、均值 18.2；layer63 只用到
+62 个专家，最热 249 条、均值 33.2。按 EPLB map 还原后，目的 rank
+路由量 max/mean 分别约 2.9× 和 3.4–3.5×。这会放大本地 W4A8 与
+dispatch 的到达偏差，但单独复放证明 combine 本身不是计算瓶颈。
+
+因此后续优先级是：均衡专家/目的 rank 负载、降低 graph replay 的
+rank 启动偏差，再把 shared expert 通过 `async_finish` 与 combine
+重叠；不要先改 combine kernel。
+
 ### 当前遗留
 
 - 完整 1M 冷请求的 prefill 曾在服务端跑完（约 43 分钟），但不是
