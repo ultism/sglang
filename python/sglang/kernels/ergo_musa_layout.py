@@ -440,7 +440,11 @@ def w4a8_packed_expert_forward_compact(
     dst_offsets = torch.cumsum(padded, dim=0, dtype=torch.int32) - padded
     total_padded = (dst_offsets[-1] + padded[-1]).reshape(1)
     capacity = max_routes + local_experts * (TILE_M - 1)
-    max_m_tiles = (max_routes + TILE_M - 1) // TILE_M
+    # ``counts[e]`` is bounded by the packed slot width, not by the global
+    # route budget.  Sizing the task grid from ``max_routes`` launches one
+    # mostly-empty task grid per expert (e.g. 72 M-tiles for a 9-token verify
+    # whose slots hold at most 144 rows), which dominates small verifies.
+    max_m_tiles = (max_rows + TILE_M - 1) // TILE_M
 
     compact_hidden = torch.zeros(
         capacity, hidden, dtype=torch.bfloat16, device=device

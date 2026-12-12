@@ -248,6 +248,14 @@ def _use_token_sharded_prefill(forward_batch) -> bool:
     from sglang.srt.runtime_context import get_parallel
 
     parallel = get_parallel()
+    if (
+        forward_batch.forward_mode.is_target_verify()
+        and os.environ.get("SGLANG_ERGO_TARGET_VERIFY_DECODE", "0") == "1"
+        and forward_batch.input_ids is not None
+        and forward_batch.input_ids.shape[0]
+        <= int(getattr(parallel, "moe_ep_size", 1))
+    ):
+        return False
     return (
         int(getattr(parallel, "moe_ep_size", 1)) > 1
         and int(getattr(parallel.tp_group, "world_size", 1)) > 1
@@ -840,9 +848,15 @@ class ErgoRoutedExperts(nn.Module):
             local_norm_scale = norm_scale
         else:
             local_norm_scale = norm_scale[self.local_expert_ids]
+        compact_min_routes = int(
+            os.environ.get("SGLANG_ERGO_W4A8_PACKED_COMPACT_MIN_ROUTES", "256")
+        )
         use_compact = (
             os.environ.get("SGLANG_ERGO_W4A8_PACKED_COMPACT", "1") == "1"
-            and packed_hidden.shape[1] >= 256
+            and (
+                packed_hidden.shape[1] >= 256
+                or int(max_routes or 0) >= compact_min_routes
+            )
         )
         if use_compact:
             return w4a8_packed_expert_forward_compact(
@@ -965,14 +979,32 @@ class ErgoMoE(nn.Module):
             max_decode_tokens = int(
                 os.environ.get("SGLANG_ERGO_DEEPEP_DECODE_MAX_TOKENS", "8")
             )
+            max_verify_tokens = int(
+                os.environ.get("SGLANG_ERGO_DEEPEP_VERIFY_MAX_TOKENS", "64")
+            )
+            is_verify_decode_lp = (
+                forward_batch is not None
+                and forward_batch.forward_mode.is_target_verify()
+                and os.environ.get("SGLANG_ERGO_TARGET_VERIFY_DECODE", "0")
+                == "1"
+                and positions is not None
+                and positions.shape[0] <= self.experts.ep_size
+            )
             use_decode_lp_bypass = (
                 os.environ.get("SGLANG_ERGO_DECODE_STATIC_LP_BYPASS", "1") == "1"
                 and forward_batch is not None
-                and forward_batch.forward_mode.is_decode()
+                and (
+                    forward_batch.forward_mode.is_decode()
+                    or is_verify_decode_lp
+                )
                 and hidden_states.shape[0]
-                <= int(
-                    os.environ.get(
-                        "SGLANG_ERGO_DECODE_STATIC_LP_BYPASS_TOKENS", "8"
+                <= (
+                    max_verify_tokens
+                    if is_verify_decode_lp
+                    else int(
+                        os.environ.get(
+                            "SGLANG_ERGO_DECODE_STATIC_LP_BYPASS_TOKENS", "8"
+                        )
                     )
                 )
             )
@@ -1109,19 +1141,38 @@ class ErgoMoE(nn.Module):
                 topk.topk_ids, route_positions
             )
         backend = os.environ.get("SGLANG_ERGO_EP_BACKEND", "allreduce").lower()
+        is_target_verify = (
+            forward_batch is not None
+            and forward_batch.forward_mode.is_target_verify()
+        )
+        use_verify_decode = (
+            is_target_verify
+            and os.environ.get("SGLANG_ERGO_TARGET_VERIFY_DECODE", "0") == "1"
+            # The low-latency decode formulation shards the verify window
+            # across EP ranks.  It is validated for one token per rank; larger
+            # verify batches stay on the prefill path until the padded
+            # multi-token dispatch is proven graph-safe.
+            and positions is not None
+            and positions.shape[0] <= self.experts.ep_size
+        )
         use_deepep_prefill = (
             backend == "deepep"
             and self.experts.ep_size > 1
             and forward_batch is not None
             and forward_batch.forward_mode.is_extend()
+            and not use_verify_decode
         )
         use_deepep_decode = (
             backend == "deepep"
             and self.experts.ep_size > 1
             and forward_batch is not None
-            and forward_batch.forward_mode.is_decode()
+            and (
+                forward_batch.forward_mode.is_decode()
+                or use_verify_decode
+            )
             and os.environ.get("SGLANG_ERGO_DEEPEP_DECODE", "0") == "1"
-            and hidden_states.shape[0] <= max_decode_tokens
+            and hidden_states.shape[0]
+            <= (max_verify_tokens if use_verify_decode else max_decode_tokens)
         )
         if token_sharded and not use_deepep_prefill:
             raise RuntimeError(
@@ -1138,6 +1189,19 @@ class ErgoMoE(nn.Module):
                     max_tokens_per_rank = max(sizes)
                 else:
                     max_tokens_per_rank = hidden_states.shape[0]
+                prefill_step = _prefill_max_tokens()
+                if (
+                    forward_batch.forward_mode.is_target_verify()
+                    and not token_sharded
+                ):
+                    # A single-request verify window is 9 tokens, not a prefill
+                    # chunk. Padding it to 128 tokens per EP rank wastes 14x
+                    # dispatch/combine and local-expert work.  Keep the
+                    # token-sharded multi-request path on the prefill chunk
+                    # size until its small-step graph capture is validated.
+                    prefill_step = max(
+                        8, min(prefill_step, int(max_tokens_per_rank))
+                    )
                 with _profile_region("ergo_deepep_dispatch_combine"):
                     routed = deepep_low_latency_prefill_forward(
                         hidden_states,
@@ -1145,7 +1209,7 @@ class ErgoMoE(nn.Module):
                         topk.topk_weights,
                         self.experts.dispatch_num_experts,
                         self.experts.forward_packed,
-                        _prefill_max_tokens(),
+                        prefill_step,
                         max_tokens_per_rank=max_tokens_per_rank,
                     )
             else:
@@ -1171,7 +1235,7 @@ class ErgoMoE(nn.Module):
                     topk.topk_weights,
                     self.experts.dispatch_num_experts,
                     self.experts.forward_packed,
-                    max_decode_tokens,
+                    max_verify_tokens if use_verify_decode else max_decode_tokens,
                 )
         else:
             with _profile_region("ergo_routed_experts"):

@@ -1396,12 +1396,21 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
     def _init_scheduler_metadata_for_batch(self, forward_batch: SchedulerMetadataBatch):
         self._init_scheduler_metadata(forward_batch)
 
+    def _set_graph_verify_max_seqlen(self, forward_mode) -> None:
+        # The generic target-verify graph metadata leaves max_seq_len_k unset
+        # because CUDA FA3 does not read it. MUSA FA3 builds its scheduler plan
+        # from this value, so capture and replay must both use the same static
+        # upper bound; otherwise the plan is built for a single KV token.
+        if forward_mode.is_target_verify() and self.forward_metadata is not None:
+            self.forward_metadata.max_seq_len_k = self.max_kv_len
+
     def _prepare_graph_capture_scheduler_metadata(
         self,
         bs: int,
         forward_mode,
         spec_info,
     ):
+        self._set_graph_verify_max_seqlen(forward_mode)
         forward_batch_for_init = self._synthetic_forward_batch_for_scheduler_metadata(
             forward_mode, spec_info, batch_size=bs
         )
@@ -1415,6 +1424,7 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
         spec_info,
     ):
         """Regenerate replay metadata without changing graph-captured addresses."""
+        self._set_graph_verify_max_seqlen(forward_mode)
         forward_batch_for_init = self._synthetic_forward_batch_for_scheduler_metadata(
             forward_mode, spec_info, batch_size=bs
         )

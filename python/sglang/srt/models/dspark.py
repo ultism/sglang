@@ -672,8 +672,17 @@ class DSparkDraftMixin:
         # Embeds with the shared target embedding INSIDE the draft graph
         # (the runner skips the eager input_embeds staging when the draft
         # model exposes forward_embed). Targets such as Ergo keep FP32
-        # embeddings while the draft computes in BF16.
-        return self.embed_tokens(input_ids).to(self.fc.weight.dtype)
+        # embeddings while the draft computes in BF16. Use a decoder-layer
+        # norm weight: `fc` and the final norm may be kept in FP32 for the
+        # target-hidden projection even though the draft layers are BF16.
+        layers = getattr(self, "layers", None)
+        norm = getattr(layers[0], "input_layernorm", None) if layers else None
+        dtype = (
+            norm.weight.dtype
+            if norm is not None
+            else self.fc.weight.dtype
+        )
+        return self.embed_tokens(input_ids).to(dtype)
 
     def compute_base_logits(
         self, hidden: torch.Tensor

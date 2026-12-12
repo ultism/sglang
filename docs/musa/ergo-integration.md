@@ -564,5 +564,85 @@ logprob/文本漂移，因此**默认关闭**；其余融合由
 
 - 完整 1M 冷请求的 prefill 曾在服务端跑完（约 43 分钟），但不是
   当前目标；800K 配置若需跑满 1M，要提高静态显存配额。
-- DSpark 的 MUSA 支持仍待端到端生成验证；动态 EPLB rebalance
-  尚未接入。`
+- DSpark 已完成 FP8 target KV + BF16 draft KV 的端到端生成、
+  target/draft CUDA graph 和 trace 验证；多请求 verify 仍走 prefill
+  路径，decode low-latency 的多 token/rank 形态尚未 graph-safe。
+  动态 EPLB rebalance 尚未接入。
+
+### DSpark 端到端验证与 profile（2026-12-12）
+
+验证配置：138/139、TP16/EP16、target FP8 KV、draft BF16 KV、
+`--context-length 8192`、DeepEP low-latency、static EPLB/LP、shared
+expert TP4；target verify 与 draft graph 均开启。启动脚本和 overlay
+在 `/tmp/opencode/start_ergo_dspark_graph_server.sh`、
+`/tmp/opencode/ergo-deepep-full-overlay`，容器内 cache 挂到
+`/home/ubuntu/ergo_dspark_cache`。
+
+本轮修复了三个问题：
+
+1. **draft embedding dtype**：target 的 `tok_embeddings` 是 FP32，而
+   draft 层是 BF16。`DFlashDraftModel.forward` 优先调用
+   `forward_embed`，后者按 decoder-layer norm 的 dtype 转 embedding；
+   不能看 `fc.weight`，因为 `fc` 可能仍保留 FP32。
+2. **target verify graph 的 scheduler metadata**：MUSA FA3 的
+   target-verify graph 之前把 `max_seq_len_k` 留在默认值 0，scheduler
+   plan 实际按 1 个 KV token 构造，短上下文能碰巧工作、长上下文输出
+   错误。现在 capture/replay 都用 `max_kv_len` 静态上界，graph 与
+   eager DSpark 输出一致。
+3. **单请求 verify 走 decode low-latency**：9-token verify 窗口不再按
+   128-token prefill 粒度 dispatch；bs=1 时复用 decode LL 路径并绕过
+   LP 求解器。多请求（每 rank 超过 1 个 verify token）暂时仍走
+   prefill 路径。
+
+功能结果（greedy、FP8 target KV）：
+
+| 用例 | 非投机基线 | DSpark | 接受率 / 接受长度 |
+| --- | --- | --- | --- |
+| 短 prompt，64 token | 13.59 s | **6.45 s** | 29.6% / 3.37 |
+| 2065-token 真实长 prompt，64 token | 20.26 s | **9.47 s** | **90.6% / 8.0** |
+| 随机 1024-token 输入，64 token | 17.37 s | **13.14 s** | 14.5% / 2.06 |
+
+短 prompt 与真实长 prompt 的端到端加速约 **2.1×**。长 prompt 的
+DSpark 输出能连续续写原文；随机 token 输入只用于压力/健壮性，
+不代表 draft 的真实接受率。
+
+同配置 trace（真实长 prompt、accept length 8.0；profiler 会拉长
+墙钟，但单步 kernel 时间可用于归因）：
+
+| 阶段 | 墙钟/步 | 主要 GPU 时间 |
+| --- | --- | --- |
+| target verify | **298.9 ms** | LL combine 77.5、W4A8 66.9、BF16 AllReduce 51.5、Elementwise 22.4、Router GEMM 16.5、LL dispatch 12.0、AllGather 8.6、Attention 3.5 ms |
+| draft | **7.69 ms** | BF16 AllReduce 3.34、FP32 AllReduce 1.24、BF16 GEMM 1.48、Attention 0.21 ms |
+
+verify 的 GPU busy 约 94%。当前主要矛盾已经不是 attention，而是
+LL combine 的 barrier 等待、W4A8 小 tile 效率和 shared-expert TP
+all-reduce。
+
+负结果与边界：
+
+- 多请求 verify 直接套 decode LL 会在 `num_tokens_per_rank > 1` 的
+  padding 路径挂死/触发 watchdog，因此当前只对 bs=1 启用；bs=2/4
+  仍可运行，但走 prefill verify，聚合吞吐分别约 2.23 / 4.81 token/s。
+- `SGLANG_ERGO_W4A8_PACKED_COMPACT_MIN_ROUTES=128` 会让小 verify
+  走 compact，实测更慢且改变接受率，默认保持 256；
+  `SGLANG_ERGO_DECODE_REPLICA_SPREAD=1` 对 DSpark 无收益，默认关闭。
+- 投机 verify 一次并行算 9 个 token，attention/MoE 的归约顺序与
+  单 token decode 不完全相同。greedy 首 token logprob 与非投机一致，
+  后续 top 候选接近，但长文本可能走出不同轨迹；若要求逐 token
+  一致，需要继续做 target verify logits 的 reference 对拍，而不能
+  只看接受率。
+
+下一步优化建议：
+
+1. 修多请求 verify：为 `num_tokens_per_rank > 1` 设计无 `-1` padding
+   的 dispatch/combine 形态（或验证 padded 路径），再打开 bs=2–4 的
+   decode LL，这是当前并发 DSpark 的最大缺口。
+2. 降低 verify 的 LL combine barrier：按路由热度做负载均衡/副本
+   放置，或减少同层 W4A8 的 rank 间时长差；不要先改 combine kernel。
+3. 继续压 verify 的 W4A8 与 shared-expert all-reduce：评估 verify
+   形状的 K-split/tile 参数，以及 shared TP4 all-reduce 与 routed
+   计算的串行必要性。draft 的 7.7 ms 里约 4.6 ms 是集合通信，也值得
+   单独看 draft TP/通信域。
+4. 把 DSpark 验证从 8K 扩到 800K 配置，补长上下文下的接受率、
+   TTFT/TPOT 和稳定性；若要求与非投机逐 token 一致，再补 logits
+   reference 对拍。`

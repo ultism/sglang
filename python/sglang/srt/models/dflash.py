@@ -1287,10 +1287,12 @@ class DFlashDraftModel(nn.Module):
         pp_proxy_tensors=None,
     ) -> LogitsProcessorOutput:
         if input_embeds is None:
-            if self.embed_tokens is not None:
-                input_embeds = self.embed_tokens(input_ids)
-            elif hasattr(self, "forward_embed"):
+            # DSpark's forward_embed casts the shared target embedding to the
+            # draft compute dtype; prefer it over the raw (often FP32) table.
+            if hasattr(self, "forward_embed"):
                 input_embeds = self.forward_embed(input_ids)
+            elif self.embed_tokens is not None:
+                input_embeds = self.embed_tokens(input_ids)
             else:
                 raise ValueError(
                     "DFlashDraftModel requires `input_embeds` (use the target "
