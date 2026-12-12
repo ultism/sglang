@@ -364,8 +364,8 @@ all-reduce：前三者更慢或收益不稳定，BF16 all-reduce 在最终版本
   `nonzero + index_select` 并处理零有效行。compact 容量必须按
   `world × tokens × topk` 计算，不能只按本 rank 的 token 数。
 - 首次 compact/W4A8 形状可能触发约 3 s 的 kernel 加载/JIT；稳态计时
-  必须排除首轮。容器 cache 挂载为 `/tmp/ergo_full_cache:/root/.cache`，
-  但该目录仍是临时路径，后续应换成持久目录。
+  必须排除首轮。容器 cache 已从 `/tmp/ergo_full_cache` 迁到持久目录
+  `/home/ubuntu/ergo_cache:/root/.cache`。
 
 **最终数据流**
 
@@ -403,10 +403,50 @@ all-reduce：前三者更慢或收益不稳定，BF16 all-reduce 在最终版本
 但 decode 实测约 9.8 ms/层，慢于 masked packed 路径的约 7.9 ms/层；
 该实验代码已移除，保留 masked K-split。
 
+### Shared expert 放置修正：默认复制，大 MLP 显式 TP
+
+原实现把 shared expert 硬编码成 `attn_tp` 的 Column/RowParallel，
+与 DeepEP/A2A 的集成方式不一致：decode 每层多一次 TP16 all-reduce，
+prefill 又做了一次 AG + ReduceScatter。SGLang 的 DeepSeek 和 K3
+默认都把 shared expert 放在 `replicated`；K3 只在显式配置
+`--shared-experts-tp-size` 时才切分。
+
+Ergo 的 shared expert 也是大 MLP：每层 `up + down` 为
+`2 × 8192 × 8192 = 134M` 参数，和 K3 的 `3 × 7168 × 6144 = 132M`
+同量级。因此改为与 K3 相同的策略：
+
+- 默认复制，EP rank 直接算本地 token shard，无 TP 通信；
+- 显式 `--shared-experts-tp-size N` 时使用 `shared_experts_tp` 子组；
+- token-sharded prefill 只在子组内 AG + ReduceScatter，保证归并的是
+  同一批 token；decode 在子组内 all-reduce；
+- `--shared-experts-tp-size` 的模型白名单加入 `ErgoForCausalLM`。
+
+全复制虽然省通信，但 63 层 shared 权重每 rank 约 16.9 GB，直接挤占
+1M KV cache：
+
+| Shared expert 配置 | `--mem-fraction-static` | KV pool |
+| --- | --- | --- |
+| 全复制 | 0.85 | 59,200 tokens |
+| 全复制 | 0.92 | 418,624 tokens |
+| TP4 | 0.90 | 1,078,976 tokens |
+| **TP4** | **0.85** | **823,040 tokens** |
+
+TP4 时每 rank shared 权重约 4.2 GB。最终采用 0.85 配置、
+`--context-length 800000`：KV pool 为 823,040 tokens，满足 700K
+以上上下文目标，同时保留约 11.3 GB 激活/运行时余量；若必须跑满
+1M，可提高到 0.90，但余量会降到约 7.4 GB。138/139 上 smoke、
+stress 和 8K 长输入全部通过；单请求 64-token decode 5.10 token/s，
+8 并发各 128 token 聚合 33.88 token/s，墙钟 30.22 s。
+
+700K 以上冷请求也已验收：720,000 token prompt、`max_new_tokens=1`、
+`cached_tokens=0`，curl 端到端 1,644 s（服务端 e2e 1,640.7 s），
+返回 `prompt_tokens=720000`、`completion_tokens=1`。该测试使用
+`--context-length 1048576`；最终 800K 配置的 KV pool 更大，容量
+不受影响。
+
 ### 当前遗留
 
-- KV pool 当前约 1,020,416 tokens，低于
-  `--context-length 1048576`；完整 1M 单请求仍需提高
-  `--mem-fraction-static` 或释放更多显存后再验收。
+- 完整 1M 冷请求的 prefill 曾在服务端跑完（约 43 分钟），但不是
+  当前目标；800K 配置若需跑满 1M，要提高静态显存配额。
 - DSpark 的 MUSA 支持仍待端到端生成验证；动态 EPLB rebalance
   尚未接入。`

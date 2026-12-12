@@ -29,6 +29,7 @@ from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
     QKVParallelLinear,
+    ReplicatedLinear,
     RowParallelLinear,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
@@ -421,22 +422,48 @@ class ErgoDense(nn.Module):
 
 
 class ErgoSharedExpert(nn.Module):
-    def __init__(self, config: ErgoConfig, prefix: str) -> None:
+    """Shared expert with the same placement policy as SGLang's A2A models.
+
+    By default the weights are replicated and each rank evaluates its local
+    token rows directly.  A large shared MLP can instead opt into an explicit
+    ``shared_experts_tp`` subgroup, matching K3's ``--shared-experts-tp-size``
+    path; token-sharded prefill then uses AG + ReduceScatter so the TP ranks
+    reduce partials for the same tokens rather than mixing token shards.
+    """
+
+    def __init__(
+        self, config: ErgoConfig, prefix: str, *, tp_size: int = 1
+    ) -> None:
         super().__init__()
-        self.up_proj = ColumnParallelLinear(
-            config.hidden_size,
-            config.shared_intermediate_size,
-            bias=False,
-            prefix=add_prefix("shared_up_proj", prefix),
-            parallel_group="attn_tp",
-        )
-        self.down_proj = RowParallelLinear(
-            config.shared_intermediate_size,
-            config.hidden_size,
-            bias=False,
-            prefix=add_prefix("shared_down_proj", prefix),
-            parallel_group="attn_tp",
-        )
+        self.tp_size = int(tp_size)
+        if self.tp_size > 1:
+            self.up_proj = ColumnParallelLinear(
+                config.hidden_size,
+                config.shared_intermediate_size,
+                bias=False,
+                prefix=add_prefix("shared_up_proj", prefix),
+                parallel_group="shared_experts_tp",
+            )
+            self.down_proj = RowParallelLinear(
+                config.shared_intermediate_size,
+                config.hidden_size,
+                bias=False,
+                prefix=add_prefix("shared_down_proj", prefix),
+                parallel_group="shared_experts_tp",
+            )
+        else:
+            self.up_proj = ReplicatedLinear(
+                config.hidden_size,
+                config.shared_intermediate_size,
+                bias=False,
+                prefix=add_prefix("shared_up_proj", prefix),
+            )
+            self.down_proj = ReplicatedLinear(
+                config.shared_intermediate_size,
+                config.hidden_size,
+                bias=False,
+                prefix=add_prefix("shared_down_proj", prefix),
+            )
 
     def forward(
         self, x: torch.Tensor, skip_all_reduce: bool = False
@@ -444,10 +471,13 @@ class ErgoSharedExpert(nn.Module):
         if x.shape[0] == 0:
             return x
         up, _ = self.up_proj(x)
-        down, _ = self.down_proj(
-            torch.relu(up.float()).pow(2).to(up.dtype),
-            skip_all_reduce=skip_all_reduce,
-        )
+        activated = torch.relu(up.float()).pow(2).to(up.dtype)
+        if self.tp_size > 1:
+            down, _ = self.down_proj(
+                activated, skip_all_reduce=skip_all_reduce
+            )
+        else:
+            down, _ = self.down_proj(activated)
         return down
 
 
@@ -800,7 +830,22 @@ class ErgoMoE(nn.Module):
             os.environ.get("SGLANG_ERGO_EXPERT_BACKEND", "w4a8"),
             layer_id=layer_id,
         )
-        self.shared_expert = ErgoSharedExpert(config, add_prefix("shared", prefix))
+        from sglang.srt.runtime_context import get_parallel
+
+        parallel = get_parallel()
+        self.shared_expert_tp_size = int(
+            getattr(parallel, "shared_experts_tp_size", None) or 1
+        )
+        self.shared_expert_tp_group = (
+            parallel.shared_experts_tp_group
+            if self.shared_expert_tp_size > 1
+            else None
+        )
+        self.shared_expert = ErgoSharedExpert(
+            config,
+            add_prefix("shared", prefix),
+            tp_size=self.shared_expert_tp_size,
+        )
         self.shared_expert_output_norm = ErgoNormScale(
             (config.hidden_size,), config.rms_norm_eps
         )
@@ -1025,11 +1070,24 @@ class ErgoMoE(nn.Module):
                     flush=True,
                 )
         with _profile_region("ergo_shared_expert"):
-            if token_sharded:
+            if self.shared_expert_tp_size > 1 and token_sharded:
+                # The shared-TP group owns a contiguous slice of the TP token
+                # shards. Gather only those rows so every TP rank reduces
+                # partials for the same tokens, then scatter back.
+                tp_ranks = list(tp_group.ranks)
+                shared_sizes = [
+                    sizes[tp_ranks.index(rank)]
+                    for rank in self.shared_expert_tp_group.ranks
+                ]
                 shared = _token_sharded_mlp(
-                    self.shared_expert, hidden_states, sizes, tp_group
+                    self.shared_expert,
+                    hidden_states,
+                    shared_sizes,
+                    self.shared_expert_tp_group,
                 )
             else:
+                # Replicated: local token rows need no collective. Explicit
+                # shared TP in decode reduces across its (smaller) subgroup.
                 shared = self.shared_expert(hidden_states)
             shared = self.shared_expert_output_norm(shared)
         return _bf16(shared + routed)
