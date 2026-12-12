@@ -480,6 +480,38 @@ dispatch 的到达偏差，但单独复放证明 combine 本身不是计算瓶�
 rank 启动偏差，再把 shared expert 通过 `async_finish` 与 combine
 重叠；不要先改 combine kernel。
 
+### Decode 副本分散 A/B：默认不启用
+
+实现了可选的 `SGLANG_ERGO_DECODE_REPLICA_SPREAD`：decode 绕过 LP
+求解器，在 `partial_logical_to_all_physical_map` 内按
+`(position + logical_expert) % num_valid` 确定性选副本。该 map 已按
+rank 折叠成本地/同节点优先，能保留 EPLB 的本地性。
+
+第一版曾使用全局 `replica_slots`，会把 token 发到远端副本，破坏
+本地性；该版本已废弃。修正后的离线 decode 8-token 组目的 rank
+max/mean 如下（primary → spread）：
+
+| 层 | primary | spread |
+| --- | --- | --- |
+| 1 | 2.28 | 2.19 |
+| 2 | 2.24 | 2.07 |
+| 3 | 2.21 | 2.03 |
+| 18 | 2.80 | 2.77 |
+| 63 | 3.47 | **2.24** |
+
+只有热专家最集中的 layer63 改善明显，其余层收益很小。端到端 A/B
+也没有稳定收益：
+
+| 配置 | 单请求 64-token decode | 8 并发各 128 token 聚合 |
+| --- | --- | --- |
+| primary | 5.04 token/s | 33.57 token/s |
+| spread | 5.01 token/s | 33.40 token/s |
+
+trace 中 rank0 combine 也没有下降：bs=1 为 62.27 → 62.57 ms/token，
+bs=8 为 74.56 → 77.59 ms/token。结论是静态 hash 分散不足以改善
+decode 关键路径，因此该选项**默认关闭**，保留给后续不同 EPLB map
+或负载感知 rebalance 实验；不能把它当成已生效的优化。
+
 ### 当前遗留
 
 - 完整 1M 冷请求的 prefill 曾在服务端跑完（约 43 分钟），但不是

@@ -851,6 +851,10 @@ class ErgoMoE(nn.Module):
         )
         self._decode_static_dispatch_info = None
         self._decode_static_dispatch_info_ready = False
+        self._decode_replica_dispatch_info = None
+        self._decode_replica_dispatch_info_ready = False
+        self._decode_replica_candidates = None
+        self._decode_replica_num_valid = None
 
     def forward(
         self,
@@ -895,7 +899,10 @@ class ErgoMoE(nn.Module):
                 logits = torch.matmul(
                     hidden_states.float(), self.gate_kernel.float().t()
                 )
-            use_static_decode_dispatch = (
+            max_decode_tokens = int(
+                os.environ.get("SGLANG_ERGO_DEEPEP_DECODE_MAX_TOKENS", "8")
+            )
+            use_decode_lp_bypass = (
                 os.environ.get("SGLANG_ERGO_DECODE_STATIC_LP_BYPASS", "1") == "1"
                 and forward_batch is not None
                 and forward_batch.forward_mode.is_decode()
@@ -906,7 +913,64 @@ class ErgoMoE(nn.Module):
                     )
                 )
             )
-            if use_static_decode_dispatch:
+            # Decode must not run the LP solver (one EP all-reduce plus IPM per
+            # layer), but it should still use EPLB's redundant replicas.  Pick
+            # a replica deterministically from token position and logical
+            # expert id; this is graph-safe and has no collective.
+            use_decode_replica_spread = (
+                use_decode_lp_bypass
+                and os.environ.get("SGLANG_ERGO_DECODE_REPLICA_SPREAD", "0") == "1"
+                and os.environ.get("SGLANG_ERGO_EPLB_PRIMARY_ONLY", "0") != "1"
+                and self.experts.uses_physical_dispatch
+            )
+            if use_decode_replica_spread:
+                # TopK resolves a missing dispatch-info argument to the global
+                # LP config, so pass an explicit identity static map to keep
+                # the ids logical without invoking the LP solver.
+                if not self._decode_replica_dispatch_info_ready:
+                    self._decode_replica_dispatch_info_ready = True
+                    from dataclasses import replace
+
+                    from sglang.srt.eplb.expert_location_dispatch import (
+                        ExpertLocationDispatchInfo,
+                    )
+
+                    info = ExpertLocationDispatchInfo.init_new(self.layer_id)
+                    if info is not None:
+                        logical_count = (
+                            info.partial_logical_to_all_physical_map.shape[0]
+                        )
+                        identity = torch.arange(
+                            logical_count,
+                            dtype=torch.long,
+                            device=hidden_states.device,
+                        )
+                        self._decode_replica_dispatch_info = replace(
+                            info,
+                            ep_dispatch_algorithm="static",
+                            partial_logical_to_rank_dispatch_physical_map=identity,
+                        )
+                        # This map is already collapsed per rank to local /
+                        # same-node replicas when available.  Spreading inside
+                        # it preserves locality instead of spraying tokens to
+                        # every global replica.
+                        self._decode_replica_candidates = (
+                            info.partial_logical_to_all_physical_map
+                        )
+                        self._decode_replica_num_valid = (
+                            info.partial_logical_to_all_physical_map_num_valid
+                        )
+                if self._decode_replica_dispatch_info is not None:
+                    topk = self.topk_router(
+                        hidden_states,
+                        logits,
+                        expert_location_dispatch_info=(
+                            self._decode_replica_dispatch_info
+                        ),
+                    )
+                else:
+                    topk = self.topk_router(hidden_states, logits)
+            elif use_decode_lp_bypass and self.experts.uses_physical_dispatch:
                 if not self._decode_static_dispatch_info_ready:
                     self._decode_static_dispatch_info_ready = True
                     from dataclasses import replace
@@ -959,13 +1023,29 @@ class ErgoMoE(nn.Module):
                     f"layer{self.layer_id}_rank{torch.distributed.get_rank()}.pt",
                 ),
             )
-        dispatch_ids = self.experts.dispatch_ids(
-            topk.topk_ids, route_positions
-        )
+        if use_decode_replica_spread:
+            logical_ids = topk.topk_ids.long()
+            if route_positions is None:
+                token_positions = torch.zeros(
+                    logical_ids.shape[0],
+                    dtype=torch.long,
+                    device=logical_ids.device,
+                )
+            else:
+                token_positions = route_positions.reshape(-1).long()
+            candidates = self._decode_replica_candidates[logical_ids]
+            num_valid = self._decode_replica_num_valid[logical_ids]
+            replica_choice = (
+                token_positions.reshape(-1, 1) + logical_ids
+            ) % num_valid
+            dispatch_ids = candidates.gather(
+                -1, replica_choice.unsqueeze(-1)
+            ).squeeze(-1)
+        else:
+            dispatch_ids = self.experts.dispatch_ids(
+                topk.topk_ids, route_positions
+            )
         backend = os.environ.get("SGLANG_ERGO_EP_BACKEND", "allreduce").lower()
-        max_decode_tokens = int(
-            os.environ.get("SGLANG_ERGO_DEEPEP_DECODE_MAX_TOKENS", "8")
-        )
         use_deepep_prefill = (
             backend == "deepep"
             and self.experts.ep_size > 1
@@ -1033,7 +1113,9 @@ class ErgoMoE(nn.Module):
         else:
             with _profile_region("ergo_routed_experts"):
                 routed = self.experts(
-                    hidden_states, topk.topk_ids, topk.topk_weights
+                    hidden_states,
+                    dispatch_ids if use_decode_replica_spread else topk.topk_ids,
+                    topk.topk_weights,
                 )
             if self.experts.ep_size > 1:
                 # Fallback decode path: every rank evaluates its local experts
@@ -1058,8 +1140,11 @@ class ErgoMoE(nn.Module):
         ):
             from sglang.srt.runtime_context import get_parallel
 
+            reference_ids = (
+                dispatch_ids if use_decode_replica_spread else topk.topk_ids
+            )
             reference = self.experts(
-                hidden_states, topk.topk_ids, topk.topk_weights
+                hidden_states, reference_ids, topk.topk_weights
             )
             reference = get_parallel().moe_ep_group.all_reduce(reference)
             if torch.distributed.get_rank() == 0:
