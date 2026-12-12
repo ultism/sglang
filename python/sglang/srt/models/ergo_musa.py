@@ -55,6 +55,68 @@ def _bf16(value: torch.Tensor) -> torch.Tensor:
     return value.to(torch.bfloat16).float()
 
 
+def _fuse_elementwise() -> bool:
+    return os.environ.get("SGLANG_ERGO_FUSE_ELEMENTWISE", "1") == "1"
+
+
+def _fuse_rmsnorm() -> bool:
+    # The fused reduction order differs from torch.mean by ~1e-6. Keep the
+    # exact PyTorch path unless the caller explicitly opts in.
+    return os.environ.get("SGLANG_ERGO_FUSE_RMSNORM", "0") == "1"
+
+
+def _rms_norm_fp32(
+    x: torch.Tensor, weight: torch.Tensor, eps: float
+) -> torch.Tensor:
+    if (
+        _fuse_rmsnorm()
+        and x.is_musa
+        and x.is_contiguous()
+        and weight.is_contiguous()
+    ):
+        from sglang.kernels.ergo_musa_ops import rms_norm_fp32
+
+        return rms_norm_fp32(x, weight, eps)
+    variance = x.float().pow(2).mean(dim=-1, keepdim=True)
+    return x.float() * torch.rsqrt(variance + eps) * weight
+
+
+def _residual_blend(
+    branch: torch.Tensor,
+    residual: torch.Tensor,
+    branch_coefficient: torch.Tensor,
+    residual_coefficient: torch.Tensor,
+) -> torch.Tensor:
+    if (
+        _fuse_elementwise()
+        and branch.is_musa
+        and branch.is_contiguous()
+        and residual.is_contiguous()
+    ):
+        from sglang.kernels.ergo_musa_ops import residual_blend
+
+        return residual_blend(
+            branch, residual, branch_coefficient, residual_coefficient
+        )
+    return (
+        branch_coefficient * branch.float()
+        + residual_coefficient * residual.float()
+    )
+
+
+def _relu2_bf16(x: torch.Tensor) -> torch.Tensor:
+    if (
+        _fuse_elementwise()
+        and x.is_musa
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+    ):
+        from sglang.kernels.ergo_musa_ops import relu2_bf16
+
+        return relu2_bf16(x)
+    return torch.relu(x.float()).pow(2).to(x.dtype)
+
+
 def _token_sizes(total: int, world_size: int) -> list[int]:
     base, remainder = divmod(int(total), int(world_size))
     return [base + (1 if rank < remainder else 0) for rank in range(world_size)]
@@ -257,8 +319,7 @@ class ErgoRMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        variance = x.float().pow(2).mean(dim=-1, keepdim=True)
-        return x.float() * torch.rsqrt(variance + self.eps) * self.weight
+        return _rms_norm_fp32(x, self.weight, self.eps)
 
 
 class ErgoNormScale(nn.Module):
@@ -298,9 +359,11 @@ class ErgoResidual(nn.Module):
         self.residual_coefficient.copy_(residual)
 
     def forward(self, branch: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
-        return (
-            self.branch_coefficient * branch.float()
-            + self.residual_coefficient * residual.float()
+        return _residual_blend(
+            branch,
+            residual,
+            self.branch_coefficient,
+            self.residual_coefficient,
         )
 
 
@@ -416,7 +479,7 @@ class ErgoDense(nn.Module):
             return x
         up, _ = self.up(x)
         return self.down(
-            torch.relu(up.float()).pow(2).to(up.dtype),
+            _relu2_bf16(up),
             skip_all_reduce=skip_all_reduce,
         )[0]
 
@@ -471,7 +534,7 @@ class ErgoSharedExpert(nn.Module):
         if x.shape[0] == 0:
             return x
         up, _ = self.up_proj(x)
-        activated = torch.relu(up.float()).pow(2).to(up.dtype)
+        activated = _relu2_bf16(up)
         if self.tp_size > 1:
             down, _ = self.down_proj(
                 activated, skip_all_reduce=skip_all_reduce

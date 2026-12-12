@@ -17,12 +17,14 @@ from sglang.kernels.ergo_musa_ops import (
     gather_packed_compact,
     gather_routes,
     quant_mxfp8_dynamic,
-    quant_mxfp8_packed,
-    relu2_mxfp8_dynamic,
-    relu2_mxfp8_packed,
+    quant_mxfp8_dynamic_bf16,
+    quant_mxfp8_packed_bf16,
+    relu2_mxfp8_dynamic_noact,
+    relu2_mxfp8_packed_noact,
     route_layout,
     route_rmsnorm_normalize,
     route_rmsnorm_normalize_packed,
+    route_rmsnorm_normalize_packed_bf16,
     route_rmsnorm_weighted_sum,
     scatter_packed_compact,
     scatter_rows,
@@ -172,7 +174,6 @@ def _w4a8_expert_forward_chunk(
     tokens, topk = topk_ids.shape
     # Keep the large DeepEP receive buffer in BF16. Only the bounded
     # per-chunk workspace needs FP32.
-    hidden_states = hidden_states.float()
     max_padded = tokens * topk + num_local_experts * (TILE_M - 1)
     if os.environ.get("SGLANG_ERGO_DEBUG_W4A8_SHAPES") == "1":
         print(
@@ -215,8 +216,11 @@ def _w4a8_expert_forward_chunk(
 
     if pre_scattered:
         max_padded = tokens
-        up_padded = hidden_states.float()
+        # Compact gather already produced BF16; quantize it directly without
+        # materializing an FP32 copy of the receive buffer.
+        up_padded = hidden_states
     else:
+        hidden_states = hidden_states.float()
         up_padded = torch.zeros(
             max_padded, hidden, dtype=torch.float32,
             device=hidden_states.device,
@@ -234,7 +238,14 @@ def _w4a8_expert_forward_chunk(
         max_padded, hidden // 32, dtype=torch.float32,
         device=hidden_states.device,
     )
-    quant_mxfp8_dynamic(up_padded, q0, s0, total_padded, max_padded, hidden)
+    if pre_scattered:
+        quant_mxfp8_dynamic_bf16(
+            up_padded, q0, s0, total_padded, max_padded, hidden
+        )
+    else:
+        quant_mxfp8_dynamic(
+            up_padded, q0, s0, total_padded, max_padded, hidden
+        )
 
     w13_out = torch.zeros(
         max_padded, intermediate, dtype=torch.float32,
@@ -263,10 +274,8 @@ def _w4a8_expert_forward_chunk(
         )
 
     # Between W13 and W2: non-gated ReLU^2 + per-K32 MXFP8 quantization.
-    activated = torch.empty(
-        max_padded, intermediate, dtype=torch.float32,
-        device=hidden_states.device,
-    )
+    # The activated BF16 values are only needed to build q1/s1, so avoid the
+    # diagnostic FP32 write entirely.
     q1 = torch.empty(
         max_padded, intermediate, dtype=torch.uint8,
         device=hidden_states.device,
@@ -275,8 +284,8 @@ def _w4a8_expert_forward_chunk(
         max_padded, intermediate // 32, dtype=torch.float32,
         device=hidden_states.device,
     )
-    relu2_mxfp8_dynamic(
-        w13_out, activated, q1, s1, total_padded, max_padded, intermediate
+    relu2_mxfp8_dynamic_noact(
+        w13_out, q1, s1, total_padded, max_padded, intermediate
     )
 
     w2_out = torch.zeros(
@@ -537,10 +546,10 @@ def w4a8_packed_expert_forward(
     )
     max_m_tiles = (max_rows + TILE_M - 1) // TILE_M
 
-    x = packed_hidden.reshape(rows, hidden).float()
+    x = packed_hidden.reshape(rows, hidden)
     q0 = torch.empty(rows, hidden, dtype=torch.uint8, device=device)
     s0 = torch.empty(rows, hidden // 32, dtype=torch.float32, device=device)
-    quant_mxfp8_packed(x, q0, s0, counts, max_rows, hidden)
+    quant_mxfp8_packed_bf16(x, q0, s0, counts, max_rows, hidden)
 
     tasks = []
     for n_tile in (intermediate // TILE_N, hidden // TILE_N):
@@ -578,15 +587,12 @@ def w4a8_packed_expert_forward(
             w13_tasks, w13_out, intermediate, hidden,
         )
 
-    activated = torch.empty(
-        rows, intermediate, dtype=torch.float32, device=device
-    )
     q1 = torch.empty(rows, intermediate, dtype=torch.uint8, device=device)
     s1 = torch.empty(
         rows, intermediate // 32, dtype=torch.float32, device=device
     )
-    relu2_mxfp8_packed(
-        w13_out, activated, q1, s1, counts, max_rows, intermediate
+    relu2_mxfp8_packed_noact(
+        w13_out, q1, s1, counts, max_rows, intermediate
     )
 
     w2_out = torch.zeros(rows, hidden, dtype=torch.float32, device=device)
@@ -608,8 +614,10 @@ def w4a8_packed_expert_forward(
     row_experts = torch.arange(
         local_experts, dtype=torch.int32, device=device
     ).repeat_interleave(max_rows)
-    normalized = torch.zeros_like(w2_out)
-    route_rmsnorm_normalize_packed(
+    normalized = torch.zeros(
+        rows, hidden, dtype=torch.bfloat16, device=device
+    )
+    route_rmsnorm_normalize_packed_bf16(
         w2_out,
         row_experts,
         expert_norm_scale,
@@ -620,4 +628,4 @@ def w4a8_packed_expert_forward(
         local_experts,
         eps,
     )
-    return normalized.reshape(local_experts, max_rows, hidden).to(torch.bfloat16)
+    return normalized.reshape(local_experts, max_rows, hidden)

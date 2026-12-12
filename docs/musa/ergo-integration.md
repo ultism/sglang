@@ -529,6 +529,37 @@ decode 关键路径，因此该选项**默认关闭**，保留给后续不同 EP
 路径。后续若重试，需要先解决 MUSA graph capture 下的跨 stream 集合通信
 和 event 等待问题，而不是只改模型代码。
 
+### 零碎算子融合：默认只启用逐位一致路径
+
+按 trace 中的 Elementwise/Cast/Fill/Index 做了以下融合：
+
+- `quant_mxfp8_*_bf16`：量化直接读 BF16，去掉
+  `packed_hidden.reshape(...).float()` 的 FP32 物化；
+- `relu2_mxfp8_*_noact`：不再写诊断用的 `activated_out`；
+- `route_rmsnorm_normalize_packed_bf16`：归一化直接写 BF16，省掉
+  FP32 buffer 和最后的 cast；
+- `residual_blend`：两次乘加合成一个 kernel，并用显式
+  `__fmul_rn`/`__fadd_rn` 保持与原 PyTorch 表达式逐位一致；
+- `relu2_bf16`：shared/dense 的 ReLU² 直接 BF16 输入输出。
+
+上述五项均通过逐位对拍；在 static EPLB 配置下，融合前后的输出 token
+和 logprob 也完全一致。RMSNorm 融合（`SGLANG_ERGO_FUSE_RMSNORM`）因
+归约顺序与 `torch.mean` 不同，单元素最大差异约 `2e-6`，会放大成
+logprob/文本漂移，因此**默认关闭**；其余融合由
+`SGLANG_ERGO_FUSE_ELEMENTWISE=1` 默认启用。
+
+138/139 同口径 A/B（TP4、800K、LP）：
+
+| 指标 | 融合前 | 逐位融合后 |
+| --- | --- | --- |
+| 单请求 64-token decode | 5.09 token/s | **5.13 token/s** |
+| 8 并发各 128 token 聚合 | 33.95 token/s | **34.24 token/s** |
+| `full_stress_test.py` 8 并发短请求 | 约 9.12 s | **8.17 s** |
+| smoke completion / chat | 4.26 / 5.89 s | **4.18 / 5.19 s** |
+
+可选 RMSNorm 融合单独测试单请求约 5.22 token/s，但 8 并发没有稳定
+收益且有数值漂移，不作为默认路径。
+
 ### 当前遗留
 
 - 完整 1M 冷请求的 prefill 曾在服务端跑完（约 43 分钟），但不是

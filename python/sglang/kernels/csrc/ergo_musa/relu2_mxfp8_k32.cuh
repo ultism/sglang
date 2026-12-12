@@ -65,7 +65,9 @@ __global__ void relu2_mxfp8_k32_kernel(
 
   const float value = ergo_relu2_bf16(up[row * intermediate + column]);
   values[threadIdx.x] = value;
-  activated_out[row * intermediate + column] = value;
+  if (activated_out != nullptr) {
+    activated_out[row * intermediate + column] = value;
+  }
   __syncthreads();
 
   if (threadIdx.x == 0) {
@@ -97,6 +99,22 @@ inline void relu2_mxfp8_k32(
   const int groups = intermediate / kActivationGroup;
   relu2_mxfp8_k32_kernel<<<rows * groups, kActivationGroup, 0, stream>>>(
       up, activated_out, q, scales, rows, intermediate, total_rows,
+      counts, max_rows_per_expert);
+}
+
+inline void relu2_mxfp8_k32_noact(
+    const float* up,
+    uint8_t* q,
+    float* scales,
+    int rows,
+    int intermediate,
+    musaStream_t stream = 0,
+    const int* total_rows = nullptr,
+    const int* counts = nullptr,
+    int max_rows_per_expert = 0) {
+  const int groups = intermediate / kActivationGroup;
+  relu2_mxfp8_k32_kernel<<<rows * groups, kActivationGroup, 0, stream>>>(
+      up, nullptr, q, scales, rows, intermediate, total_rows,
       counts, max_rows_per_expert);
 }
 

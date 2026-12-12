@@ -91,6 +91,63 @@ __global__ void route_rmsnorm_normalize_kernel(
   }
 }
 
+// BF16-output variant used by the packed decode path. The FP32 kernel above
+// writes values that are already BF16-rounded, so writing BF16 directly is
+// bit-identical to the old FP32 buffer followed by a cast.
+__global__ void route_rmsnorm_normalize_bf16_kernel(
+    const float* expert_out,
+    const int32_t* expert_ids,
+    const float* norm_scales,
+    __mt_bfloat16* normalized_out,
+    int routes,
+    int hidden,
+    int num_experts,
+    float eps,
+    const int* counts = nullptr,
+    int max_rows_per_expert = 0) {
+  __shared__ float reduce[kRouteThreads];
+  const int route = blockIdx.x;
+  const int tid = threadIdx.x;
+  if (route >= routes) return;
+
+  const int expert = expert_ids[route];
+  if (expert < 0 || expert >= num_experts) {
+    for (int col = tid; col < hidden; col += kRouteThreads) {
+      normalized_out[route * hidden + col] = __mt_bfloat16(0.0f);
+    }
+    return;
+  }
+  if (counts != nullptr) {
+    const int slot = route - expert * max_rows_per_expert;
+    if (slot >= counts[expert]) return;
+  }
+
+  float values[kRouteColsPerThread];
+  float partial = 0.0f;
+#pragma unroll
+  for (int i = 0; i < kRouteColsPerThread; ++i) {
+    const int col = tid + i * kRouteThreads;
+    values[i] = route_round_bf16(expert_out[route * hidden + col]);
+    partial += values[i] * values[i];
+  }
+  reduce[tid] = partial;
+  __syncthreads();
+  for (int offset = kRouteThreads / 2; offset > 0; offset >>= 1) {
+    if (tid < offset) reduce[tid] += reduce[tid + offset];
+    __syncthreads();
+  }
+  const float rstd = rsqrtf(reduce[0] / static_cast<float>(hidden) + eps);
+  __syncthreads();
+
+#pragma unroll
+  for (int i = 0; i < kRouteColsPerThread; ++i) {
+    const int col = tid + i * kRouteThreads;
+    const float scale = norm_scales[expert * hidden + col];
+    normalized_out[route * hidden + col] =
+        __mt_bfloat16(route_round_bf16(values[i] * rstd * scale));
+  }
+}
+
 // One CTA per token. Invalid routes are forced to zero before this stage, so
 // they contribute nothing even when the caller's route_weights are nonzero.
 // THREADS is tunable: more threads hide the top_k serial reads better, but
@@ -141,6 +198,23 @@ inline void route_rmsnorm_normalize(
     const int* counts = nullptr,
     int max_rows_per_expert = 0) {
   route_rmsnorm_normalize_kernel<<<routes, kRouteThreads, 0, stream>>>(
+      expert_out, expert_ids, norm_scales, normalized_out,
+      routes, hidden, num_experts, eps, counts, max_rows_per_expert);
+}
+
+inline void route_rmsnorm_normalize_bf16(
+    const float* expert_out,
+    const int32_t* expert_ids,
+    const float* norm_scales,
+    __mt_bfloat16* normalized_out,
+    int routes,
+    int hidden,
+    int num_experts,
+    float eps,
+    musaStream_t stream = 0,
+    const int* counts = nullptr,
+    int max_rows_per_expert = 0) {
+  route_rmsnorm_normalize_bf16_kernel<<<routes, kRouteThreads, 0, stream>>>(
       expert_out, expert_ids, norm_scales, normalized_out,
       routes, hidden, num_experts, eps, counts, max_rows_per_expert);
 }
