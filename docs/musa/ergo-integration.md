@@ -512,6 +512,23 @@ bs=8 为 74.56 → 77.59 ms/token。结论是静态 hash 分散不足以改善
 decode 关键路径，因此该选项**默认关闭**，保留给后续不同 EPLB map
 或负载感知 rebalance 实验；不能把它当成已生效的优化。
 
+### Shared expert 与 LL combine 重叠：MUSA 当前不可行
+
+尝试了两种把 shared expert 藏进 LL combine 等待时间的方式，均未通过
+运行时验证，代码已回退：
+
+1. DeepEP `low_latency_combine(async_finish=True)` 返回 event，主流先算
+   shared expert 再 `event.current_stream_wait()`：decode graph capture
+   挂死。
+2. 参照 K3 的 side-stream 写法，shared expert 在独立 MUSA stream 上计算，
+   主流继续 dispatch/combine，最后 `wait_stream`：decode graph capture
+   同样挂死；关闭 decode/prefill CUDA graph 后，eager 模式又触发
+   scheduler watchdog（300 s）。
+
+因此当前 MUSA DeepEP/MCCL 组合下不做 shared/combine 重叠，保留串行
+路径。后续若重试，需要先解决 MUSA graph capture 下的跨 stream 集合通信
+和 event 等待问题，而不是只改模型代码。
+
 ### 当前遗留
 
 - 完整 1M 冷请求的 prefill 曾在服务端跑完（约 43 分钟），但不是
