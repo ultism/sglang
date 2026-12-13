@@ -15,7 +15,7 @@ namespace k32::router {
 // memory, then one thread per token accumulates the dot product in K order.
 // This is bit-identical to the reference FP32 GEMM while avoiding the SGEMM
 // tile waste and the BF16->FP32 weight conversion.
-constexpr int kRouterMaxTokens = 16;
+constexpr int kRouterMaxTokens = 256;
 constexpr int kRouterThreads = 256;
 
 __global__ void __launch_bounds__(kRouterThreads) router_gemm_kernel(

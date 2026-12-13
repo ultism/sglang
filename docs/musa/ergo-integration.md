@@ -854,3 +854,56 @@ combine 全部消掉，verify 也最多约 **1.35×**，解释不了数倍到十
   单靠改 combine kernel 的收益上限约 26%。
 - 对 real48 这类会分叉的请求，继续查 BF16 近值排序和批次形状
   敏感性；否则调度上最好避免让低接受率长请求长期拖住整批。
+
+### 继续压缩 verify：router 上限与量化 block 合并（2026-12-13）
+
+**多请求 router 回退修复。** bs=2/3/4 的 verify 分别是 18/27/36
+token，但精确 `router_gemm_shared` 原先限制 `tokens<=16`，导致
+这些形状回退到 FP32 `torch.matmul`。bs=4 profile 中，回退路径
+约 73 ms/步；精确 router 本身在 bs=1 只有 16.5 ms/步。
+
+现在 router kernel 与模型侧上限都扩到 256 token，累加顺序不变。
+18/27/36/64/72/128/256 token 与 FP32 reference 全部逐位一致；
+18–128 token 单次约 0.26–0.27 ms。bs=4 的 verify 墙钟从约
+441 ms 降到约 402 ms，router 项恢复为约 17.2 ms/步。
+
+**量化 kernel 合并 K32 group。** 原量化 kernel 每个 K32 group
+启动一个 32-thread block，8192 宽一行要 256 个 block。改为一个
+256-thread CTA 处理 8 个 group，grid 减少 8 倍；每个 group 的
+absmax、scale 和 FP8 转换顺序不变。packed 稀疏路径也更快，
+G=16 复测略差，保留 G=8。
+
+- 量化 scale 与 q 字节均逐位一致；G=16 相对 G=8 退化，已回退。
+- bs=4：W13 input quant 11.69 → **6.38 ms/步**，W2 ReLU²+quant
+  6.10 → **3.38 ms/步**；verify 墙钟 402 → **394.7 ms**。
+- prefill 同样受益；2065-token 单请求 64 token 从约 10.52 s 降到
+  **8.82 s**，输出与 logprob 对拍指标不变。
+
+稳态并发矩阵（每 prompt 只在首轮前 flush，每请求 64 token）：
+
+| prompt | 并发 | 优化前热轮 | router+量化优化后热轮 |
+| --- | --- | --- | --- |
+| real48 | 2 | 28.72 token/s | **33.01 token/s** |
+| real48 | 4 | 44.01 token/s | **48.85 token/s** |
+| count | 2 | 30.83 token/s | **35.48 token/s** |
+| count | 4 | 55.27 token/s | **62.56 token/s** |
+| repeat | 2 | 31.48 token/s | **36.10 token/s** |
+| repeat | 4 | 58.27 token/s | **66.14 token/s** |
+
+当前 bs=4 verify 剩余大头：W4A8 GEMM 132 ms、LL combine 82 ms、
+BF16 AllReduce 58 ms、Elementwise 24 ms、LL dispatch 21 ms、
+Router GEMM 17 ms、AllGather 11 ms。下一步按收益排序：
+
+1. **融合 K-split reduce**：当前 W13/W2 归并约 11.9 ms/步。把
+   W13 的 split 归并与 ReLU²+量化融合、W2 的 split 归并与 RMSNorm
+   融合，可少一轮全局读写和 kernel launch。
+2. **combine/rank 均衡**：combine 约 21% 且主要含等待；需要在线或
+   周期性负载均衡，而不是继续改归并算法。
+3. **AllReduce 等待归因**：58 ms 中有实际通信，也有前几层 rank
+   到达偏斜；先区分 attention `wo` 与 shared TP4，再决定通信域或
+   融合策略。简单前置 barrier 实测无收益，不保留。
+4. **Elementwise/RMSNorm**：约 24 ms，主要是 PyTorch RMSNorm 的
+   多 kernel 路径。现有 fused RMSNorm 有数值漂移且此前 8 并发收益
+   不稳，若重试必须重新做过 logits/接受率验收。
+5. **draft 通信**：bs=4 draft 约 10–14 ms/步，其中 BF16/FP32
+   AllReduce 占大头；相对 verify 仍小，排在后面。

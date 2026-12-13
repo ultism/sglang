@@ -72,12 +72,11 @@ void relu2_mxfp8(
   TORCH_CHECK(scales.numel() == rows * (intermediate / 32),
               "scales shape mismatch");
 
-  const int groups = static_cast<int>(intermediate / 32);
   musaStream_t stream = at::musa::getCurrentMUSAStream();
-  ergo_musa::relu2_mxfp8_k32_kernel<<<rows * groups, 32, 0, stream>>>(
+  ergo_musa::relu2_mxfp8_k32(
       up.data_ptr<float>(), activated.data_ptr<float>(),
       q.data_ptr<uint8_t>(), scales.data_ptr<float>(),
-      static_cast<int>(rows), static_cast<int>(intermediate));
+      static_cast<int>(rows), static_cast<int>(intermediate), stream);
 }
 
 void quant_mxfp8_dynamic(
@@ -267,7 +266,7 @@ void quant_mxfp8_packed_bf16(
       reinterpret_cast<const __mt_bfloat16*>(input.data_ptr()),
       q.data_ptr<uint8_t>(), scales.data_ptr<float>(), rows,
       static_cast<int>(width), stream, nullptr, counts.data_ptr<int32_t>(),
-      static_cast<int>(max_rows_per_expert));
+      static_cast<int>(max_rows_per_expert), 8);
 }
 
 void relu2_mxfp8_packed(
@@ -304,7 +303,7 @@ void relu2_mxfp8_packed(
       up.data_ptr<float>(), activated.data_ptr<float>(),
       q.data_ptr<uint8_t>(), scales.data_ptr<float>(), rows,
       static_cast<int>(intermediate), stream, nullptr,
-      counts.data_ptr<int32_t>(), static_cast<int>(max_rows_per_expert));
+      counts.data_ptr<int32_t>(), static_cast<int>(max_rows_per_expert), 8);
 }
 
 void relu2_mxfp8_packed_noact(
@@ -335,7 +334,7 @@ void relu2_mxfp8_packed_noact(
   ergo_musa::relu2_mxfp8_k32_noact(
       up.data_ptr<float>(), q.data_ptr<uint8_t>(), scales.data_ptr<float>(),
       rows, static_cast<int>(intermediate), stream, nullptr,
-      counts.data_ptr<int32_t>(), static_cast<int>(max_rows_per_expert));
+      counts.data_ptr<int32_t>(), static_cast<int>(max_rows_per_expert), 8);
 }
 
 void gather_packed_compact(

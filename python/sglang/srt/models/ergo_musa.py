@@ -974,7 +974,10 @@ class ErgoMoE(nn.Module):
         with _profile_region("ergo_router"):
             use_router_gemm = (
                 os.environ.get("SGLANG_ERGO_ROUTER_GEMM", "1") == "1"
-                and hidden_states.shape[0] <= 16
+                and hidden_states.shape[0]
+                <= int(
+                    os.environ.get("SGLANG_ERGO_ROUTER_GEMM_MAX_TOKENS", "256")
+                )
                 and hidden_states.dtype == torch.bfloat16
                 and self.gate_kernel.dtype == torch.bfloat16
             )
