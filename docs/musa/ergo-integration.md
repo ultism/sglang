@@ -907,3 +907,30 @@ Router GEMM 17 ms、AllGather 11 ms。下一步按收益排序：
    不稳，若重试必须重新做过 logits/接受率验收。
 5. **draft 通信**：bs=4 draft 约 10–14 ms/步，其中 BF16/FP32
    AllReduce 占大头；相对 verify 仍小，排在后面。
+
+### AllReduce 归因与 shared TP 负结果（2026-12-14）
+
+把 bs=4 的 BF16 AllReduce 拆开后，来源是每层两次：
+
+- attention `wo`：TP16；
+- MLP down：dense 层或 shared expert，当前也都走 TP16。
+
+合计 128 次/verify。前 3 个 layer-pair 约占 20 ms，主要是 graph
+replay 启动后的 rank 到达偏斜；其余约 30–38 ms 是小消息 all-reduce
+的延迟。前置 barrier 实测没有收益，已回退。
+
+shared expert 还发现一个实现细节：`RowParallelLinear` 对非 `"tp"`
+的 `parallel_group` 最终调用 `tensor_model_parallel_all_reduce()`，
+而它固定使用全局 TP 组。因此 `--shared-experts-tp-size 4` 在 decode
+中实际仍是 TP16 all-reduce。各 shared-TP 组持有相同分区时，TP16
+会得到 TP4 组结果的 4 倍；实测范数比 **3.9999**。后面的 RMSNorm
+基本消除了这个尺度差异，所以输出仍能保持正常。
+
+尝试过直接改成 TP4 组内 all-reduce，并补回 4× 尺度以维持原数值。
+虽然通信范围从跨节点 TP16 降到节点内 TP4，但归约顺序变化仍会改变
+近值 logits：real48 的接受率从 90.6% 降到约 17–18%，64 token 墙钟
+从约 8.8 s 退化到约 13–14 s。**该改法已否决并回退。**
+
+因此 AllReduce 不是简单的“把 TP16 改成 TP4”：draft 对原归约顺序
+形成的数值轨迹很敏感。后续若再动这里，必须同时做 target/draft
+一致性或接受率验收，不能只看通信耗时。
