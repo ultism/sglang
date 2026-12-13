@@ -555,6 +555,14 @@ def w4a8_packed_expert_forward(
     s0 = torch.empty(rows, hidden // 32, dtype=torch.float32, device=device)
     quant_mxfp8_packed_bf16(x, q0, s0, counts, max_rows, hidden)
 
+    # Optional load-balancing experiment: make every local expert execute the
+    # same number of M tiles so ranks reach low_latency_combine together.
+    # Invalid rows are never referenced by combine, but the extra compute can
+    # trade a wider GEMM for a shorter barrier wait.
+    uniform_tasks = os.environ.get("SGLANG_ERGO_W4A8_UNIFORM_TASKS", "0") == "1"
+    task_counts = (
+        torch.full_like(counts, max_rows) if uniform_tasks else counts
+    )
     tasks = []
     for n_tile in (intermediate // TILE_N, hidden // TILE_N):
         task = torch.empty(
@@ -562,7 +570,7 @@ def w4a8_packed_expert_forward(
             dtype=torch.int32,
             device=device,
         )
-        build_tasks(counts, local_experts, max_m_tiles, n_tile, task)
+        build_tasks(task_counts, local_experts, max_m_tiles, n_tile, task)
         tasks.append(task)
     w13_tasks, w2_tasks = tasks
 
@@ -581,13 +589,13 @@ def w4a8_packed_expert_forward(
             device=device,
         )
         w4a8_grouped_m16_n64_ksplit(
-            q0, s0, up_proj, up_scale, counts, offsets, offsets,
+            q0, s0, up_proj, up_scale, task_counts, offsets, offsets,
             w13_tasks, w13_partial, w13_out, intermediate, hidden,
             w13_split, rows,
         )
     else:
         w4a8_grouped_m16_n64(
-            q0, s0, up_proj, up_scale, counts, offsets, offsets,
+            q0, s0, up_proj, up_scale, task_counts, offsets, offsets,
             w13_tasks, w13_out, intermediate, hidden,
         )
 
@@ -605,13 +613,13 @@ def w4a8_packed_expert_forward(
             w2_split * rows * hidden, dtype=torch.float32, device=device
         )
         w4a8_grouped_m16_n64_ksplit(
-            q1, s1, down_proj, down_scale, counts, offsets, offsets,
+            q1, s1, down_proj, down_scale, task_counts, offsets, offsets,
             w2_tasks, w2_partial, w2_out, hidden, intermediate,
             w2_split, rows,
         )
     else:
         w4a8_grouped_m16_n64(
-            q1, s1, down_proj, down_scale, counts, offsets, offsets,
+            q1, s1, down_proj, down_scale, task_counts, offsets, offsets,
             w2_tasks, w2_out, hidden, intermediate,
         )
 

@@ -253,7 +253,7 @@ def _use_token_sharded_prefill(forward_batch) -> bool:
         and os.environ.get("SGLANG_ERGO_TARGET_VERIFY_DECODE", "0") == "1"
         and forward_batch.input_ids is not None
         and forward_batch.input_ids.shape[0]
-        <= int(getattr(parallel, "moe_ep_size", 1))
+        <= 4 * int(getattr(parallel, "moe_ep_size", 1))
     ):
         return False
     return (
@@ -627,6 +627,11 @@ class ErgoRoutedExperts(nn.Module):
             torch.tensor(local_ids, dtype=torch.long),
             persistent=True,
         )
+        self.register_buffer(
+            "physical_to_logical",
+            torch.tensor(order, dtype=torch.long),
+            persistent=False,
+        )
         global_to_local = torch.full(
             (config.num_experts,), -1, dtype=torch.long
         )
@@ -886,6 +891,17 @@ class ErgoMoE(nn.Module):
     def __init__(self, config: ErgoConfig, layer_id: int, prefix: str) -> None:
         super().__init__()
         self.layer_id = layer_id
+        self._load_record_dir = os.environ.get("SGLANG_ERGO_LOAD_RECORD_DIR")
+        self._load_record_interval = int(
+            os.environ.get("SGLANG_ERGO_LOAD_RECORD_INTERVAL", "1")
+        )
+        self._load_record_steps = 0
+        if self._load_record_dir:
+            self.register_buffer(
+                "_load_counts",
+                torch.zeros(config.num_experts, dtype=torch.long),
+                persistent=False,
+            )
         self.gate_kernel = nn.Parameter(
             torch.empty(config.num_experts, config.hidden_size, dtype=torch.bfloat16)
         )
@@ -988,7 +1004,7 @@ class ErgoMoE(nn.Module):
                 and os.environ.get("SGLANG_ERGO_TARGET_VERIFY_DECODE", "0")
                 == "1"
                 and positions is not None
-                and positions.shape[0] <= self.experts.ep_size
+                and positions.shape[0] <= 4 * self.experts.ep_size
             )
             use_decode_lp_bypass = (
                 os.environ.get("SGLANG_ERGO_DECODE_STATIC_LP_BYPASS", "1") == "1"
@@ -1012,9 +1028,12 @@ class ErgoMoE(nn.Module):
             # layer), but it should still use EPLB's redundant replicas.  Pick
             # a replica deterministically from token position and logical
             # expert id; this is graph-safe and has no collective.
+            replica_spread_mode = os.environ.get(
+                "SGLANG_ERGO_DECODE_REPLICA_SPREAD", "0"
+            )
             use_decode_replica_spread = (
                 use_decode_lp_bypass
-                and os.environ.get("SGLANG_ERGO_DECODE_REPLICA_SPREAD", "0") == "1"
+                and replica_spread_mode in ("1", "2")
                 and os.environ.get("SGLANG_ERGO_EPLB_PRIMARY_ONLY", "0") != "1"
                 and self.experts.uses_physical_dispatch
             )
@@ -1120,26 +1139,77 @@ class ErgoMoE(nn.Module):
             )
         if use_decode_replica_spread:
             logical_ids = topk.topk_ids.long()
-            if route_positions is None:
-                token_positions = torch.zeros(
-                    logical_ids.shape[0],
-                    dtype=torch.long,
-                    device=logical_ids.device,
-                )
-            else:
-                token_positions = route_positions.reshape(-1).long()
             candidates = self._decode_replica_candidates[logical_ids]
             num_valid = self._decode_replica_num_valid[logical_ids]
-            replica_choice = (
-                token_positions.reshape(-1, 1) + logical_ids
-            ) % num_valid
+            if replica_spread_mode == "2":
+                # Per-expert round-robin: the n-th token routed to a logical
+                # expert uses replica n % num_replicas.  This balances each
+                # hot expert across its physical copies instead of relying on
+                # global token positions, which can alias badly for a subset
+                # of experts.
+                flat_ids = logical_ids.reshape(-1)
+                valid = flat_ids >= 0
+                safe_ids = flat_ids.clamp_min(0)
+                one_hot = torch.nn.functional.one_hot(
+                    safe_ids, num_classes=self.experts.num_experts
+                ).to(torch.int32)
+                one_hot = one_hot * valid.unsqueeze(-1).to(torch.int32)
+                occurrence = (
+                    (one_hot.cumsum(dim=0) - 1).clamp_min(0) * one_hot
+                ).sum(dim=-1)
+                replica_choice = (
+                    occurrence.reshape_as(logical_ids) % num_valid
+                )
+            else:
+                if route_positions is None:
+                    token_positions = torch.zeros(
+                        logical_ids.shape[0],
+                        dtype=torch.long,
+                        device=logical_ids.device,
+                    )
+                else:
+                    token_positions = route_positions.reshape(-1).long()
+                replica_choice = (
+                    token_positions.reshape(-1, 1) + logical_ids
+                ) % num_valid
             dispatch_ids = candidates.gather(
                 -1, replica_choice.unsqueeze(-1)
             ).squeeze(-1)
+            dispatch_ids = torch.where(
+                logical_ids >= 0,
+                dispatch_ids,
+                torch.full_like(dispatch_ids, -1),
+            )
         else:
             dispatch_ids = self.experts.dispatch_ids(
                 topk.topk_ids, route_positions
             )
+        if self._load_record_dir and (
+            forward_batch.forward_mode.is_decode()
+            or forward_batch.forward_mode.is_target_verify()
+        ):
+            load_ids = topk.topk_ids
+            if self.experts.uses_physical_dispatch:
+                load_ids = self.experts.physical_to_logical[
+                    load_ids.clamp_min(0)
+                ]
+            load_ids = load_ids[topk.topk_ids >= 0]
+            self._load_counts += torch.bincount(
+                load_ids.reshape(-1), minlength=self.experts.num_experts
+            ).to(self._load_counts.dtype)
+            self._load_record_steps += 1
+            if (
+                self._load_record_steps % self._load_record_interval == 0
+                and torch.distributed.get_rank() == 0
+            ):
+                os.makedirs(self._load_record_dir, exist_ok=True)
+                torch.save(
+                    self._load_counts.cpu(),
+                    os.path.join(
+                        self._load_record_dir,
+                        f"layer{self.layer_id}.pt",
+                    ),
+                )
         backend = os.environ.get("SGLANG_ERGO_EP_BACKEND", "allreduce").lower()
         is_target_verify = (
             forward_batch is not None
@@ -1148,12 +1218,11 @@ class ErgoMoE(nn.Module):
         use_verify_decode = (
             is_target_verify
             and os.environ.get("SGLANG_ERGO_TARGET_VERIFY_DECODE", "0") == "1"
-            # The low-latency decode formulation shards the verify window
-            # across EP ranks.  It is validated for one token per rank; larger
-            # verify batches stay on the prefill path until the padded
-            # multi-token dispatch is proven graph-safe.
+            # All verify batch sizes share one fixed low-latency capacity
+            # (4 tokens per rank).  MUSA DeepEP hangs when a buffer switches
+            # down to a smaller capacity between calls.
             and positions is not None
-            and positions.shape[0] <= self.experts.ep_size
+            and positions.shape[0] <= 4 * self.experts.ep_size
         )
         use_deepep_prefill = (
             backend == "deepep"
@@ -1236,6 +1305,7 @@ class ErgoMoE(nn.Module):
                     self.experts.dispatch_num_experts,
                     self.experts.forward_packed,
                     max_verify_tokens if use_verify_decode else max_decode_tokens,
+                    min_capacity=4 if use_verify_decode else 1,
                 )
         else:
             with _profile_region("ergo_routed_experts"):

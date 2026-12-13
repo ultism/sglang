@@ -363,6 +363,7 @@ def deepep_low_latency_forward(
     num_experts: int,
     local_packed_forward,
     max_tokens: int,
+    min_capacity: int = 1,
 ) -> torch.Tensor:
     """Dispatch/combine one decode step with DeepEP low-latency kernels.
 
@@ -386,6 +387,11 @@ def deepep_low_latency_forward(
     if total_tokens == 0:
         return hidden_states.float()
     per_rank = max(1, (total_tokens + world - 1) // world)
+    # MUSA DeepEP cannot safely switch a low-latency buffer down to a smaller
+    # dispatch capacity between calls (the next dispatch hangs).  Callers that
+    # change batch sizes pass a fixed floor so all verify graphs share one
+    # capacity; normal decode keeps its historical capacity of 1.
+    capacity = max(per_rank, int(min_capacity))
     padded_tokens = per_rank * world
     if padded_tokens != total_tokens:
         pad = padded_tokens - total_tokens
@@ -418,7 +424,7 @@ def deepep_low_latency_forward(
     packed, packed_count, handle, _, _ = buffer.low_latency_dispatch(
         local_hidden,
         local_ids,
-        per_rank,
+        capacity,
         num_experts,
         use_fp8=False,
         async_finish=False,

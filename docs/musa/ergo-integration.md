@@ -560,14 +560,60 @@ logprob/文本漂移，因此**默认关闭**；其余融合由
 可选 RMSNorm 融合单独测试单请求约 5.22 token/s，但 8 并发没有稳定
 收益且有数值漂移，不作为默认路径。
 
+### 多请求 verify 与 combine 均衡（2026-12-13）
+
+**多请求 verify 已打通。** 之前的挂死根因不是 W4A8，而是 MUSA
+DeepEP low-latency buffer 不能在调用间把
+`num_max_dispatch_tokens_per_rank` 调小：bs=2 用 capacity 2 后，再回到
+bs=1 的 capacity 1 会挂死。现在 target verify 固定使用 capacity 4，
+bs=1–4 全部走 decode low-latency；prefill 仍用 128，128→4 的切换
+已验证安全。普通非投机 decode 仍保持原 capacity 1。
+
+| 并发（2065-token 真实 prompt，各 64 token） | capacity 2、bs=4 回退 prefill | **固定 capacity 4、bs=1–4 decode LL** |
+| --- | --- | --- |
+| 2 并发聚合 | 15.17 token/s | **17.51 token/s** |
+| 4 并发聚合 | 22.53 token/s | **35.43 token/s** |
+
+固定 capacity 的代价是 bs=1 略慢：同口径长 prompt 64 token 从
+9.47 s 变为约 10.5 s；短 prompt 基本不变。接受率/接受长度保持
+90.6% / 8.0，bs=2–4 也能保持高接受率。
+
+**combine 均衡做了三组 A/B，结论如下：**
+
+1. **副本分散无效**：现有 EPLB 只有 16 个冗余物理专家，绝大多数
+   逻辑专家仍只有一份，`SGLANG_ERGO_DECODE_REPLICA_SPREAD=1/2`
+   都没有收益。mode 2 按专家做 round-robin，也只是把同一份负载
+   换个位置。
+2. **均匀 W4A8 任务数更慢**：`SGLANG_ERGO_W4A8_UNIFORM_TASKS=1`
+   让每 rank 都算满 M tile，虽然到达 combine 更齐，但额外计算
+   远大于 barrier 收益；bs=1 长 prompt 从约 10.5 s 退化到 23.7 s，
+   默认关闭。
+3. **离线 EPLB 重排有小幅收益，但不作为默认**：新增
+   `tools/ergo/rebalance_eplb.py`，可按原始 token 数或 padded M16
+   tile 数做 greedy 物理专家重排。用真实长 prompt 采样负载生成的
+   tile-aware map，长 prompt 64 token 约 9.94 s（旧 map 约 10.52 s），
+   4 并发约 36.4 token/s（旧 map 约 35.3），随机 1024-token 输入
+   约 13.42 s（旧 map 约 13.74 s）；但短 prompt 有约 3% 波动。
+   因此保留生成器，默认仍使用原 map，避免对单一 workload 过拟合。
+
+负载采样方法：设置 `SGLANG_ERGO_LOAD_RECORD_DIR`（可选
+`SGLANG_ERGO_LOAD_RECORD_INTERVAL`），在 decode/TARGET_VERIFY 前向
+中按逻辑专家累计 token 数；然后运行 `tools/ergo/rebalance_eplb.py`。
+采样有 host 同步，只用于离线分析。
+
+当前 combine 仍占 verify 约 1/4–1/3。剩余 skew 不只来自专家
+负载，dispatch 和 shared-expert/attention all-reduce 也有明显
+r rank 差异；下一步应做在线 EPLB 或通信/计算重叠，而不是继续
+调副本选择。
+
 ### 当前遗留
 
 - 完整 1M 冷请求的 prefill 曾在服务端跑完（约 43 分钟），但不是
   当前目标；800K 配置若需跑满 1M，要提高静态显存配额。
 - DSpark 已完成 FP8 target KV + BF16 draft KV 的端到端生成、
-  target/draft CUDA graph 和 trace 验证；多请求 verify 仍走 prefill
-  路径，decode low-latency 的多 token/rank 形态尚未 graph-safe。
-  动态 EPLB rebalance 尚未接入。
+  target/draft CUDA graph 和 trace 验证；bs=1–4 均走 decode
+  low-latency verify。动态 EPLB rebalance 尚未接入，离线重排工具
+  已提供但默认不启用。
 
 ### DSpark 端到端验证与 profile（2026-12-12）
 
@@ -634,11 +680,13 @@ all-reduce。
 
 下一步优化建议：
 
-1. 修多请求 verify：为 `num_tokens_per_rank > 1` 设计无 `-1` padding
-   的 dispatch/combine 形态（或验证 padded 路径），再打开 bs=2–4 的
-   decode LL，这是当前并发 DSpark 的最大缺口。
-2. 降低 verify 的 LL combine barrier：按路由热度做负载均衡/副本
-   放置，或减少同层 W4A8 的 rank 间时长差；不要先改 combine kernel。
+1. 多请求 verify 的 capacity 固定为 4 仍有 bs=1 约 11% 的代价。
+   可以在 graph runner 的 batch 切换点做显式 buffer clean，让
+   bs=1 用 capacity 1、bs=2–4 用 capacity 4；这需要把 clean 放到
+   graph 外，不能放进 `deepep_low_latency_forward` 的捕获区。
+2. combine barrier 的下一刀应放在 dispatch/all-reduce skew，而不是
+   副本选择：评估在线 EPLB（按 tile 负载迁移物理专家）或
+   shared-expert/attention all-reduce 的通信域与算法。
 3. 继续压 verify 的 W4A8 与 shared-expert all-reduce：评估 verify
    形状的 K-split/tile 参数，以及 shared TP4 all-reduce 与 routed
    计算的串行必要性。draft 的 7.7 ms 里约 4.6 ms 是集合通信，也值得
