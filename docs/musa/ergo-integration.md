@@ -615,8 +615,9 @@ r rank 差异；下一步应做在线 EPLB 或通信/计算重叠，而不是继
   当前目标；800K 配置若需跑满 1M，要提高静态显存配额。
 - DSpark 已完成 FP8 target KV + BF16 draft KV 的端到端生成、
   target/draft CUDA graph 和 trace 验证；bs=1–4 均走 decode
-  low-latency verify。动态 EPLB rebalance 尚未接入，离线重排工具
-  已提供但默认不启用。
+  low-latency verify。800K 配置下的 720K 冷请求和 logits 对拍已完成
+  （见文末）。动态 EPLB rebalance 尚未接入，离线重排工具已提供但
+  默认不启用。
 
 ### DSpark 端到端验证与 profile（2026-12-12）
 
@@ -693,6 +694,64 @@ all-reduce。
    形状的 K-split/tile 参数，以及 shared TP4 all-reduce 与 routed
    计算的串行必要性。draft 的 7.7 ms 里约 4.6 ms 是集合通信，也值得
    单独看 draft TP/通信域。
-4. 把 DSpark 验证从 8K 扩到 800K 配置，补长上下文下的接受率、
-   TTFT/TPOT 和稳定性；若要求与非投机逐 token 一致，再补 logits
-   reference 对拍。`
+4. 800K/720K 验收和生产 graph 的 logits reference 对拍已完成；
+   后续重点转为重复长稳、W4A8 shape 调参和 shared-expert
+   all-reduce 归因。
+
+### 800K DSpark 验收与 logits 对拍（2026-12-13）
+
+**显存配置**：非投机基线仍用 `--mem-fraction-static 0.85`，KV pool
+823,040 tokens。DSpark 同时持有 target FP8 KV 和 draft BF16 KV，
+0.85 时 KV pool 只有 603,776 tokens，720K 请求会被拒绝；因此
+DSpark 改为 0.90，KV pool 825,216 tokens，graph 后余量约
+7.59 GB。两条路径均为 `--context-length 800000`。
+
+**720K 冷请求**（重复真实文本构造，cache flush 后执行）：
+
+| 配置 | prompt / completion | 墙钟 | 接受率 / 接受长度 |
+| --- | --- | --- | --- |
+| 非投机基线，0.85 | 720,000 / 1 | 1,914.96 s | — |
+| DSpark，0.90 | 720,000 / 64 | 1,922.29 s | **100% / 9.14**，7 次 verify |
+
+DSpark 的 64-token decode 相对基线 1-token 请求的增量约 7.33 s，
+折算约 **8.74 token/s**。这里的接受率来自重复真实文本，只用于
+长上下文链路和容量验收，不代表随机流量的 draft 接受率。
+
+**capacity 切换压力**：`bs=1,2,4,2,1,4` 循环，1024-token 独立
+前缀、每请求 16 token。0.85 配置跑 2 轮（12 批）、0.90 配置跑
+1 轮（6 批），共 18 批全部完成，无挂死；bs=1/2/4 均保持 decode
+low-latency verify。
+
+**生产 graph logits 对拍**：同一组 input IDs 分别请求非投机和
+DSpark，greedy、返回 top-5 logprobs；只比较两者实际生成 token
+的公共前缀，避免把 draft 轨迹分叉当成 target 数值错误。六个用例
+的首 token logprob 全部完全一致。
+
+| 用例 | 公共前缀 | 公共 token 平均/最大 abs Δ | top-5 重合 | top-1 一致 |
+| --- | --- | --- | --- | --- |
+| short | 21 | 0.0369 / 0.1401 | 95.2% | 95.2% |
+| count | **64，完全一致** | 0.0026 / 0.0380 | 94.7% | **100%** |
+| repeat | **64，完全一致** | 0.0034 / 0.1341 | 85.6% | **100%** |
+| code | 15 | 0.0099 / 0.0534 | 100% | **100%** |
+| real-2065 | 1 | 0 / 0 | 100% | 100% |
+| random-1024 | 1 | 0 / 0 | 100% | 100% |
+
+real/random 只比较到首 token，后续 draft 轨迹与非投机不同；这是
+投机解码的正常分叉，不能据此判定 target verify 错误。计数和重复
+文本两组完整 64 token 一致，说明生产 graph 下 verify 的数值偏差
+主要表现为小 logprob 扰动和近值排序变化，未观察到系统性 top-1
+偏移。
+
+另做了一次关 graph 的强制序列诊断：9-token verify 与单 token
+decode 的 top-1 在 7/9 行一致，另外两行是 BF16 lm_head 近值/同值
+候选的排序交换；该路径关闭了生产 graph，不作为最终验收口径。
+
+**一次偶发 watchdog**：首次 720K DSpark 复测曾在 prefill 中触发
+300 s watchdog，栈停在 shared-expert TP4 all-gather。相同生产
+配置随后复测成功，逐 chunk 同步的诊断版本也成功；因此暂记为偶发
+集合通信卡顿，根因未定，长稳仍需重复跑，不能把单次通过当成完全
+排除。相关请求超时已从 1800 s 放宽到 7200 s，720K 冷预填充约
+32 分钟，原 30 分钟客户端超时会先断开。
+
+复现脚本：`tools/ergo/validate_dspark_800k.py`（capture / compare /
+long / switch 四个子命令）。
