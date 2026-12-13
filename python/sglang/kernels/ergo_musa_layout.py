@@ -160,6 +160,7 @@ def _w4a8_expert_forward_chunk(
     layout: dict[str, object] | None = None,
     force_ksplit: bool | None = None,
     ksplit_w13: int | None = None,
+    ksplit_w2: int | None = None,
     pre_scattered: bool = False,
     force_pair_m: bool | None = None,
 ) -> torch.Tensor:
@@ -200,7 +201,7 @@ def _w4a8_expert_forward_chunk(
         and os.environ.get("SGLANG_ERGO_W4A8_KSPLIT", "1") == "1"
     )
     w13_split = (8 if tokens <= 2 else 4) if ksplit_w13 is None else ksplit_w13
-    w2_split = 4
+    w2_split = 4 if ksplit_w2 is None else ksplit_w2
     if layout is None:
         layout = _device_layout(
             topk_ids,
@@ -358,6 +359,8 @@ def w4a8_expert_forward(
     output_dtype: torch.dtype = torch.float32,
     force_ksplit: bool | None = None,
     ksplit_w13: int | None = None,
+    ksplit_w2: int | None = None,
+    force_pair_m: bool | None = None,
 ) -> torch.Tensor:
     """Routed-expert W4A8 forward, chunked to bound prefill workspace.
 
@@ -378,6 +381,7 @@ def w4a8_expert_forward(
             hidden_states, topk_ids, topk_weights, up_proj, up_scale,
             down_proj, down_scale, expert_norm_scale, eps=eps, layout=layout,
             force_ksplit=force_ksplit, ksplit_w13=ksplit_w13,
+            ksplit_w2=ksplit_w2, force_pair_m=force_pair_m,
         )
         return output.to(output_dtype)
     if layout is not None:
@@ -401,6 +405,8 @@ def w4a8_expert_forward(
                 eps=eps,
                 force_ksplit=force_ksplit,
                 ksplit_w13=ksplit_w13,
+                ksplit_w2=ksplit_w2,
+                force_pair_m=force_pair_m,
             ).to(output_dtype)
         )
     return output
@@ -416,6 +422,10 @@ def w4a8_packed_expert_forward_compact(
     *,
     eps: float,
     max_routes: int | None = None,
+    force_ksplit: bool | None = None,
+    ksplit_w13: int | None = None,
+    ksplit_w2: int | None = None,
+    force_pair_m: bool | None = None,
 ) -> torch.Tensor:
     """Evaluate packed expert slots with graph-safe route compaction.
 
@@ -463,7 +473,21 @@ def w4a8_packed_expert_forward_compact(
         hidden,
     )
 
-    use_pair_m = max_routes > 1024
+    if force_pair_m is None:
+        force_pair_m = max_routes > 1024
+    use_pair_m = bool(force_pair_m)
+    if force_ksplit is None:
+        force_ksplit = (
+            os.environ.get("SGLANG_ERGO_W4A8_COMPACT_KSPLIT", "0") == "1"
+        )
+    if ksplit_w13 is None:
+        ksplit_w13 = int(
+            os.environ.get("SGLANG_ERGO_W4A8_COMPACT_W13_SPLIT", "16")
+        )
+    if ksplit_w2 is None:
+        ksplit_w2 = int(
+            os.environ.get("SGLANG_ERGO_W4A8_COMPACT_W2_SPLIT", "8")
+        )
     if use_pair_m:
         max_m_pairs = (max_m_tiles + 1) // 2
         counts_pairs = ((counts + 31) >> 5) << 4
@@ -508,7 +532,9 @@ def w4a8_packed_expert_forward_compact(
         layout=layout,
         pre_scattered=True,
         force_pair_m=use_pair_m,
-        force_ksplit=False,
+        force_ksplit=force_ksplit,
+        ksplit_w13=ksplit_w13,
+        ksplit_w2=ksplit_w2,
     ).to(torch.bfloat16)
     packed_out = torch.zeros_like(packed_hidden)
     scatter_packed_compact(
@@ -533,6 +559,9 @@ def w4a8_packed_expert_forward(
     expert_norm_scale: torch.Tensor,
     *,
     eps: float,
+    force_ksplit: bool | None = None,
+    ksplit_w13: int | None = None,
+    ksplit_w2: int | None = None,
 ) -> torch.Tensor:
     """Evaluate packed low-latency DeepEP expert slots.
 
@@ -574,12 +603,28 @@ def w4a8_packed_expert_forward(
         tasks.append(task)
     w13_tasks, w2_tasks = tasks
 
+    if force_ksplit is None:
+        force_ksplit = max_rows <= 128
     use_ksplit = (
-        max_rows <= 128
+        bool(force_ksplit)
         and os.environ.get("SGLANG_ERGO_W4A8_KSPLIT", "1") == "1"
     )
-    w13_split = 8 if max_rows <= 32 else 4
-    w2_split = 4
+    if ksplit_w13 is None:
+        ksplit_w13 = int(
+            os.environ.get(
+                "SGLANG_ERGO_W4A8_PACKED_W13_SPLIT",
+                "8" if max_rows <= 32 else "16",
+            )
+        )
+    if ksplit_w2 is None:
+        ksplit_w2 = int(
+            os.environ.get(
+                "SGLANG_ERGO_W4A8_PACKED_W2_SPLIT",
+                "4" if max_rows <= 32 else "8",
+            )
+        )
+    w13_split = ksplit_w13
+    w2_split = ksplit_w2
 
     w13_out = torch.zeros(rows, intermediate, dtype=torch.float32, device=device)
     if use_ksplit:

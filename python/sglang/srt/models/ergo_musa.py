@@ -854,7 +854,7 @@ class ErgoRoutedExperts(nn.Module):
         else:
             local_norm_scale = norm_scale[self.local_expert_ids]
         compact_min_routes = int(
-            os.environ.get("SGLANG_ERGO_W4A8_PACKED_COMPACT_MIN_ROUTES", "256")
+            os.environ.get("SGLANG_ERGO_W4A8_PACKED_COMPACT_MIN_ROUTES", "512")
         )
         use_compact = (
             os.environ.get("SGLANG_ERGO_W4A8_PACKED_COMPACT", "1") == "1"

@@ -694,9 +694,9 @@ all-reduce。
    形状的 K-split/tile 参数，以及 shared TP4 all-reduce 与 routed
    计算的串行必要性。draft 的 7.7 ms 里约 4.6 ms 是集合通信，也值得
    单独看 draft TP/通信域。
-4. 800K/720K 验收和生产 graph 的 logits reference 对拍已完成；
-   后续重点转为重复长稳、W4A8 shape 调参和 shared-expert
-   all-reduce 归因。
+4. 800K/720K 验收、logits 对拍和 DSpark 典型 W4A8 shape 首轮
+   调优已完成；后续重点转为重复长稳、shared-expert all-reduce
+   归因，以及多请求下的路由分布采样。
 
 ### 800K DSpark 验收与 logits 对拍（2026-12-13）
 
@@ -755,3 +755,57 @@ decode 的 top-1 在 7/9 行一致，另外两行是 BF16 lm_head 近值/同值
 
 复现脚本：`tools/ergo/validate_dspark_800k.py`（capture / compare /
 long / switch 四个子命令）。
+
+### DSpark 典型 W4A8 shape 调优（2026-12-13）
+
+固定的是 DeepEP packed 槽位，真正参与计算的每专家有效行数
+`counts[e]` 随 draft token 路由变化。按 EP16、top-k=8、17 个本地
+专家、hidden 8192、MoE intermediate 4096，DSpark verify 的固定形状
+与原路径如下：
+
+| verify bs | verify tokens | capacity | packed 形状 | `max_routes` | 原路径 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 9 | 1 | `[17,16,8192]` | 128 | packed K-split，W13=8 / W2=4 |
+| 2 | 18 | 4 | `[17,64,8192]` | 256 | compact，K-split 关闭 |
+| 3 | 27 | 4 | `[17,64,8192]` | 256 | compact，K-split 关闭 |
+| 4 | 36 | 4 | `[17,64,8192]` | 384 | compact，K-split 关闭 |
+
+新增 `tools/ergo/bench_w4a8_shapes.py`，用生产形状合成权重，覆盖
+`empty / uniform / one_each / random / hot / single_hot / dense_one`
+七种路由分布，分别测 packed/compact、W13/W2 split 和数值一致性。
+合成权重只用于计时，端到端正确性仍由真实模型验证。
+
+**隔离结果**：bs=2–4 改为 packed K-split（W13=16、W2=8）后，
+相对原 compact 无 K-split 路径，常见分布约 **1.7–2.3×**，单专家
+热点约 **3.5–4.3×**；空路由会慢约 0.2 ms，但绝对值低于 0.7 ms。
+进一步扩展到 W13∈{8,16,32}、W2∈{4,8,16,32} 复核，bs=2–4
+的聚合最优仍是 16/8，32 路拆分没有继续收益。bs=1 保留原 8/4 不变。
+
+曾尝试把 bs=1 也改成 16/8：隔离算子只快约 4–9%，但真实 2065-token
+prompt 的接受率从 90.6% 降到 5.3%，墙钟从约 10.5 s 退化到 20.4 s。
+因此**否决 bs=1 的 split 改动**；bs=1 的最终输出和 logprob 对拍
+与改前一致。
+
+生产默认值：
+
+- `SGLANG_ERGO_W4A8_PACKED_COMPACT_MIN_ROUTES`：256 → **512**，
+  让 bs=2–4 留在 packed 路径；prefill 的大 `max_routes` 仍走 compact。
+- packed 且 `max_rows<=32`：W13=8、W2=4（保持原行为）。
+- packed 且 `max_rows>32`：W13=**16**、W2=**8**。
+- compact 路径也补齐了 K-split/W13/W2 参数，默认仍关闭，供后续
+  按真实路由分布继续 A/B。
+
+**真实模型端到端 A/B**（2065-token 共享 prompt、每请求 64 token、
+同环境重启对照）：
+
+| 并发 | 原 compact 路径 | packed K-split | 聚合吞吐变化 |
+| --- | --- | --- | --- |
+| 2 | 约 5.25 token/s | **约 6.06 token/s** | **+15%** |
+| 4 | 约 6.54 token/s | **约 7.67 token/s** | **+17%** |
+
+capacity 切换压力复测中，bs=2 墙钟约 8.44/9.44 s 降到
+6.77/7.14 s，bs=4 约 15.61/13.27 s 降到 12.96/11.99 s；
+本轮 6 批切换无挂死；连同此前 18 批，capacity 切换压力共
+24 批通过。多请求下不同 split/batch 形状仍可能因数值近值
+排序走出不同生成轨迹，接受率要按请求分别看，不能只用单请求
+接受率外推。
