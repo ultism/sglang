@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 _BUFFER = None
 _BUFFER_LOCK = threading.Lock()
 _CALL_COUNT = 0
+_LL_CAPACITY = None
 
 
 def _set_default_env() -> None:
@@ -63,6 +64,35 @@ def _decode_max_tokens() -> int:
 
 def _prefill_max_tokens() -> int:
     return int(os.environ.get("SGLANG_ERGO_DEEPEP_PREFILL_MAX_TOKENS", "128"))
+
+
+def ensure_low_latency_capacity(
+    capacity: int,
+    hidden_size: int,
+    num_experts: int,
+) -> None:
+    """Switch the shared low-latency buffer to ``capacity`` if needed.
+
+    MUSA DeepEP hangs when a low-latency buffer is switched down to a smaller
+    dispatch capacity between calls.  The clean must run outside graph
+    capture/replay; graph runners call this from their pre-replay load path,
+    while eager forwards call it lazily.  During capture the capacity has
+    already been prepared by the runner's load path.
+    """
+    global _LL_CAPACITY
+    capacity = int(capacity)
+    if _LL_CAPACITY == capacity:
+        return
+    if torch.get_device_module().is_current_stream_capturing():
+        # The graph runner prepares capacity before entering capture.
+        return
+    buffer = get_normal_buffer(
+        hidden_size,
+        num_experts=num_experts,
+        max_tokens=max(int(capacity), _prefill_max_tokens()),
+    )
+    buffer.clean_low_latency_buffer(capacity, hidden_size, num_experts)
+    _LL_CAPACITY = capacity
 
 
 def get_normal_buffer(
@@ -154,6 +184,9 @@ def get_normal_buffer(
             allow_nvlink_for_low_latency_mode=use_low_latency,
             use_ace=False,
         )
+        if use_low_latency:
+            global _LL_CAPACITY
+            _LL_CAPACITY = buffer_tokens
         return _BUFFER
 
 
@@ -392,6 +425,9 @@ def deepep_low_latency_forward(
     # change batch sizes pass a fixed floor so all verify graphs share one
     # capacity; normal decode keeps its historical capacity of 1.
     capacity = max(per_rank, int(min_capacity))
+    ensure_low_latency_capacity(
+        capacity, hidden_states.shape[-1], num_experts
+    )
     padded_tokens = per_rank * world
     if padded_tokens != total_tokens:
         pad = padded_tokens - total_tokens
@@ -477,6 +513,9 @@ def deepep_low_latency_prefill_forward(
         local_tokens,
         int(max_tokens_per_rank or 0),
         int(max_tokens),
+    )
+    ensure_low_latency_capacity(
+        int(max_tokens), hidden_states.shape[-1], num_experts
     )
     outputs = []
     for start in range(0, shard_capacity, max_tokens):

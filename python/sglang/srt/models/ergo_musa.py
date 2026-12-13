@@ -1305,7 +1305,15 @@ class ErgoMoE(nn.Module):
                     self.experts.dispatch_num_experts,
                     self.experts.forward_packed,
                     max_verify_tokens if use_verify_decode else max_decode_tokens,
-                    min_capacity=4 if use_verify_decode else 1,
+                    min_capacity=(
+                        (
+                            1
+                            if positions.shape[0] <= self.experts.ep_size
+                            else 4
+                        )
+                        if use_verify_decode
+                        else 1
+                    ),
                 )
         else:
             with _profile_region("ergo_routed_experts"):
@@ -1607,6 +1615,47 @@ class ErgoForCausalLM(nn.Module):
             )
         self.model.layers_to_capture = ids
         self.capture_aux_hidden_states = True
+
+    def prepare_for_graph_replay(self, forward_batch: ForwardBatch) -> None:
+        """Prepare the shared DeepEP low-latency capacity outside graphs."""
+        if forward_batch is None:
+            return
+        mode = forward_batch.forward_mode
+        if mode.is_target_verify():
+            if os.environ.get("SGLANG_ERGO_TARGET_VERIFY_DECODE", "0") != "1":
+                capacity = int(
+                    os.environ.get("SGLANG_ERGO_DEEPEP_PREFILL_MAX_TOKENS", "128")
+                )
+            else:
+                total_tokens = (
+                    forward_batch.input_ids.shape[0]
+                    if forward_batch.input_ids is not None
+                    else forward_batch.positions.shape[0]
+                )
+                from sglang.srt.runtime_context import get_parallel
+
+                world = int(get_parallel().moe_ep_size)
+                per_rank = max(1, (total_tokens + world - 1) // world)
+                capacity = 1 if total_tokens <= world else max(4, per_rank)
+        elif mode.is_decode():
+            capacity = 1
+        else:
+            return
+        if not hasattr(self, "_dispatch_num_experts"):
+            self._dispatch_num_experts = None
+            for module in self.model.modules():
+                if isinstance(module, ErgoMoE):
+                    self._dispatch_num_experts = (
+                        module.experts.dispatch_num_experts
+                    )
+                    break
+        if self._dispatch_num_experts is None:
+            return
+        from sglang.srt.models.ergo_deepep import ensure_low_latency_capacity
+
+        ensure_low_latency_capacity(
+            capacity, self.config.hidden_size, self._dispatch_num_experts
+        )
 
     def forward(
         self,

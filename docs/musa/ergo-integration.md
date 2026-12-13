@@ -565,18 +565,21 @@ logprob/文本漂移，因此**默认关闭**；其余融合由
 **多请求 verify 已打通。** 之前的挂死根因不是 W4A8，而是 MUSA
 DeepEP low-latency buffer 不能在调用间把
 `num_max_dispatch_tokens_per_rank` 调小：bs=2 用 capacity 2 后，再回到
-bs=1 的 capacity 1 会挂死。现在 target verify 固定使用 capacity 4，
-bs=1–4 全部走 decode low-latency；prefill 仍用 128，128→4 的切换
-已验证安全。普通非投机 decode 仍保持原 capacity 1。
+bs=1 的 capacity 1 会挂死。现在 target verify 的 bs=1–4 全部走
+decode low-latency，并通过 graph runner 的 `load_batch` 在 graph 外
+按需 `clean_low_latency_buffer`：bs=1 用 capacity 1，bs=2–4 用
+capacity 4；prefill 仍用 128。捕获和回放均验证通过，普通非投机
+decode 仍保持原 capacity 1。
 
-| 并发（2065-token 真实 prompt，各 64 token） | capacity 2、bs=4 回退 prefill | **固定 capacity 4、bs=1–4 decode LL** |
+| 并发（2065-token 真实 prompt，各 64 token） | capacity 2、bs=4 回退 prefill | **graph 外切换 capacity，bs=1–4 decode LL** |
 | --- | --- | --- |
-| 2 并发聚合 | 15.17 token/s | **17.51 token/s** |
-| 4 并发聚合 | 22.53 token/s | **35.43 token/s** |
+| 2 并发聚合 | 15.17 token/s | **约 18 token/s** |
+| 4 并发聚合 | 22.53 token/s | **约 35 token/s** |
 
-固定 capacity 的代价是 bs=1 略慢：同口径长 prompt 64 token 从
-9.47 s 变为约 10.5 s；短 prompt 基本不变。接受率/接受长度保持
-90.6% / 8.0，bs=2–4 也能保持高接受率。
+早期固定 capacity 4 的方案会让 bs=1 慢约 11%；改成 graph 外清理后，
+bs=1 冷请求 64 token 约 9.98 s，基本恢复到原来的 9.47 s。并发
+结果受前缀缓存和请求同时结束时间影响，表中为同口径热缓存轮次；
+接受率/接受长度保持约 90% / 8.0。
 
 **combine 均衡做了三组 A/B，结论如下：**
 
@@ -680,10 +683,9 @@ all-reduce。
 
 下一步优化建议：
 
-1. 多请求 verify 的 capacity 固定为 4 仍有 bs=1 约 11% 的代价。
-   可以在 graph runner 的 batch 切换点做显式 buffer clean，让
-   bs=1 用 capacity 1、bs=2–4 用 capacity 4；这需要把 clean 放到
-   graph 外，不能放进 `deepep_low_latency_forward` 的捕获区。
+1. graph 外 capacity 清理已落地，但 clean 仍有约 0.5–1 ms 的
+   切换成本。可以按 batch size 缓存 graph/capacity 组合，减少
+   bs 频繁变化时的清理次数。
 2. combine barrier 的下一刀应放在 dispatch/all-reduce skew，而不是
    副本选择：评估在线 EPLB（按 tile 负载迁移物理专家）或
    shared-expert/attention all-reduce 的通信域与算法。

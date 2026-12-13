@@ -1699,6 +1699,14 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
         self.deepep_adapter.replay()
 
+        # Model-specific pre-replay preparation (e.g. switching the shared
+        # low-latency dispatch capacity outside the captured graph).
+        prepare = getattr(
+            self.model_runner.model, "prepare_for_graph_replay", None
+        )
+        if prepare is not None:
+            prepare(forward_batch)
+
         if not forward_batch.needs_forward_metadata_init():
             if self.dllm_input_preparation is not None:
                 slot = self.buffer_registry.get_slot("dllm_input_preparation_state")
