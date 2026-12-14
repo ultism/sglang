@@ -17,8 +17,18 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 WORKDIR /workspace/sglang
 COPY . .
 
+# Runtime assets that are not stored in git.  Prepare them in the build
+# context before building:
+#   cp -a /home/ubuntu/mtshmem325 <context>/mtshmem
+#   cp /usr/lib/libmtml.so <context>/libmtml.so
+# The EPLB map is a small deployment artifact and is kept in tools/ergo.
+COPY mtshmem /usr/local/mtshmem/lib
+COPY libmtml.so /usr/local/lib/libmtml.so
+COPY tools/ergo/eplb_map17_sglang.json /opt/ergo/eplb_map17_sglang.json
+
 ENV TORCH_MUSA_ARCH_LIST=31 \
-    MATE_MUSA_ARCH_LIST=3.1
+    MATE_MUSA_ARCH_LIST=3.1 \
+    NVSHMEM_PREFIX=/usr/local/mtshmem
 
 RUN cd python/sglang/kernels/csrc/ergo_musa \
     && bash build.sh \
