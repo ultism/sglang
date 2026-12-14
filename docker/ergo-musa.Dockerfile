@@ -23,10 +23,10 @@ COPY tools ./tools
 # Runtime assets that are not stored in git.  Prepare them in the build
 # context before building:
 #   cp -a /home/ubuntu/mtshmem325 <context>/mtshmem
-#   cp /usr/lib/libmtml.so <context>/libmtml.so
+#   cp /usr/lib/libmtml.so <context>/libmtml.bin
 # The EPLB map is a small deployment artifact and is kept in tools/ergo.
 COPY mtshmem /usr/local/mtshmem/lib
-COPY libmtml.so /usr/local/lib/libmtml.so
+COPY libmtml.bin /usr/local/lib/libmtml.so
 COPY tools/ergo/eplb_map17_sglang.json /opt/ergo/eplb_map17_sglang.json
 
 ENV TORCH_MUSA_ARCH_LIST=31 \
