@@ -6,7 +6,7 @@
 #
 # Build from a clean checkout:
 #   docker build -f docker/ergo-musa.Dockerfile \
-#     --build-arg SGLANG_BUILD_COMMIT="$(git rev-parse HEAD)" \
+#     --build-arg ERGO_BUILD_COMMIT="$(git rev-parse HEAD)" \
 #     -t <registry>/sglang-musa:ergo-<commit>-musa52-py312-torch2.13 .
 
 ARG BASE_IMAGE=172.31.0.140:8080/library/sglang-musa:main-507aad966b38-musa52-py312-torch2.13
@@ -31,18 +31,20 @@ RUN cd python/sglang/kernels/csrc/ergo_musa \
     && test -n "$(find /workspace/sglang/python/sglang/kernels \
         -maxdepth 1 -name 'sglang_lplb_musa_ops.cpython-*.so' -print -quit)"
 
-ARG SGLANG_BUILD_COMMIT=unknown
-ARG SGLANG_BUILD_URL=
-ARG SGLANG_IMAGE_TAG=local/sglang-musa:ergo
-ENV SGLANG_BUILD_COMMIT=${SGLANG_BUILD_COMMIT} \
-    SGLANG_BUILD_URL=${SGLANG_BUILD_URL} \
-    SGLANG_IMAGE_TAG=${SGLANG_IMAGE_TAG}
+# Use distinct ARG names: the base image already exports SGLANG_BUILD_*
+# as ENV values, and an inherited ENV takes precedence over a same-name ARG.
+ARG ERGO_BUILD_COMMIT=unknown
+ARG ERGO_BUILD_URL=
+ARG ERGO_IMAGE_TAG=local/sglang-musa:ergo
+ENV SGLANG_BUILD_COMMIT=${ERGO_BUILD_COMMIT} \
+    SGLANG_BUILD_URL=${ERGO_BUILD_URL} \
+    SGLANG_IMAGE_TAG=${ERGO_IMAGE_TAG}
 LABEL org.opencontainers.image.source="https://github.com/sgl-project/sglang" \
-      org.opencontainers.image.revision="${SGLANG_BUILD_COMMIT}" \
-      org.opencontainers.image.version="${SGLANG_IMAGE_TAG}" \
-      org.opencontainers.image.url="${SGLANG_BUILD_URL}" \
-      ai.sglang.build.commit="${SGLANG_BUILD_COMMIT}" \
-      ai.sglang.build.url="${SGLANG_BUILD_URL}" \
-      ai.sglang.image.tag="${SGLANG_IMAGE_TAG}"
+      org.opencontainers.image.revision="${ERGO_BUILD_COMMIT}" \
+      org.opencontainers.image.version="${ERGO_IMAGE_TAG}" \
+      org.opencontainers.image.url="${ERGO_BUILD_URL}" \
+      ai.sglang.build.commit="${ERGO_BUILD_COMMIT}" \
+      ai.sglang.build.url="${ERGO_BUILD_URL}" \
+      ai.sglang.image.tag="${ERGO_IMAGE_TAG}"
 
 CMD ["/bin/bash"]
