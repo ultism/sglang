@@ -21,10 +21,12 @@ from sglang.kernels.ergo_musa_ops import (
     quant_mxfp8_packed_bf16,
     relu2_mxfp8_dynamic_noact,
     relu2_mxfp8_packed_noact,
+    relu2_mxfp8_ksplit_packed,
     route_layout,
     route_rmsnorm_normalize,
     route_rmsnorm_normalize_packed,
     route_rmsnorm_normalize_packed_bf16,
+    route_rmsnorm_normalize_ksplit_packed_bf16,
     route_rmsnorm_weighted_sum,
     scatter_packed_compact,
     scatter_rows,
@@ -266,7 +268,7 @@ def _w4a8_expert_forward_chunk(
         w4a8_grouped_m16_n64_ksplit(
             q0, s0, up_proj, up_scale, counts, output_offsets,
             output_offsets, w13_tasks, w13_partial, w13_out,
-            intermediate, hidden, w13_split, max_padded,
+            intermediate, hidden, w13_split, max_padded, False,
         )
     else:
         w4a8_grouped_m16_n64(
@@ -307,7 +309,7 @@ def _w4a8_expert_forward_chunk(
         w4a8_grouped_m16_n64_ksplit(
             q1, s1, down_proj, down_scale, counts, output_offsets,
             output_offsets, w2_tasks, w2_partial, w2_out, hidden,
-            intermediate, w2_split, max_padded,
+            intermediate, w2_split, max_padded, False,
         )
     else:
         w4a8_grouped_m16_n64(
@@ -626,7 +628,10 @@ def w4a8_packed_expert_forward(
     w13_split = ksplit_w13
     w2_split = ksplit_w2
 
-    w13_out = torch.zeros(rows, intermediate, dtype=torch.float32, device=device)
+    q1 = torch.empty(rows, intermediate, dtype=torch.uint8, device=device)
+    s1 = torch.empty(
+        rows, intermediate // 32, dtype=torch.float32, device=device
+    )
     if use_ksplit:
         w13_partial = torch.empty(
             w13_split * rows * intermediate,
@@ -635,37 +640,23 @@ def w4a8_packed_expert_forward(
         )
         w4a8_grouped_m16_n64_ksplit(
             q0, s0, up_proj, up_scale, task_counts, offsets, offsets,
-            w13_tasks, w13_partial, w13_out, intermediate, hidden,
-            w13_split, rows,
+            w13_tasks, w13_partial, w13_partial, intermediate, hidden,
+            w13_split, rows, True,
+        )
+        relu2_mxfp8_ksplit_packed(
+            w13_partial.view(w13_split, rows, intermediate),
+            q1, s1, counts, max_rows, intermediate, w13_split,
         )
     else:
+        w13_out = torch.zeros(
+            rows, intermediate, dtype=torch.float32, device=device
+        )
         w4a8_grouped_m16_n64(
             q0, s0, up_proj, up_scale, task_counts, offsets, offsets,
             w13_tasks, w13_out, intermediate, hidden,
         )
-
-    q1 = torch.empty(rows, intermediate, dtype=torch.uint8, device=device)
-    s1 = torch.empty(
-        rows, intermediate // 32, dtype=torch.float32, device=device
-    )
-    relu2_mxfp8_packed_noact(
-        w13_out, q1, s1, counts, max_rows, intermediate
-    )
-
-    w2_out = torch.zeros(rows, hidden, dtype=torch.float32, device=device)
-    if use_ksplit:
-        w2_partial = torch.empty(
-            w2_split * rows * hidden, dtype=torch.float32, device=device
-        )
-        w4a8_grouped_m16_n64_ksplit(
-            q1, s1, down_proj, down_scale, task_counts, offsets, offsets,
-            w2_tasks, w2_partial, w2_out, hidden, intermediate,
-            w2_split, rows,
-        )
-    else:
-        w4a8_grouped_m16_n64(
-            q1, s1, down_proj, down_scale, task_counts, offsets, offsets,
-            w2_tasks, w2_out, hidden, intermediate,
+        relu2_mxfp8_packed_noact(
+            w13_out, q1, s1, counts, max_rows, intermediate
         )
 
     row_experts = torch.arange(
@@ -674,15 +665,42 @@ def w4a8_packed_expert_forward(
     normalized = torch.zeros(
         rows, hidden, dtype=torch.bfloat16, device=device
     )
-    route_rmsnorm_normalize_packed_bf16(
-        w2_out,
-        row_experts,
-        expert_norm_scale,
-        normalized,
-        counts,
-        max_rows,
-        hidden,
-        local_experts,
-        eps,
-    )
+    if use_ksplit:
+        w2_partial = torch.empty(
+            w2_split * rows * hidden, dtype=torch.float32, device=device
+        )
+        w4a8_grouped_m16_n64_ksplit(
+            q1, s1, down_proj, down_scale, task_counts, offsets, offsets,
+            w2_tasks, w2_partial, w2_partial, hidden, intermediate,
+            w2_split, rows, True,
+        )
+        route_rmsnorm_normalize_ksplit_packed_bf16(
+            w2_partial.view(w2_split, rows, hidden),
+            row_experts,
+            expert_norm_scale,
+            normalized,
+            counts,
+            max_rows,
+            hidden,
+            local_experts,
+            eps,
+            w2_split,
+        )
+    else:
+        w2_out = torch.zeros(rows, hidden, dtype=torch.float32, device=device)
+        w4a8_grouped_m16_n64(
+            q1, s1, down_proj, down_scale, task_counts, offsets, offsets,
+            w2_tasks, w2_out, hidden, intermediate,
+        )
+        route_rmsnorm_normalize_packed_bf16(
+            w2_out,
+            row_experts,
+            expert_norm_scale,
+            normalized,
+            counts,
+            max_rows,
+            hidden,
+            local_experts,
+            eps,
+        )
     return normalized.reshape(local_experts, max_rows, hidden)

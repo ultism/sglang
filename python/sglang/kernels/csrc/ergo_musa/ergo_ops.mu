@@ -337,6 +337,41 @@ void relu2_mxfp8_packed_noact(
       counts.data_ptr<int32_t>(), static_cast<int>(max_rows_per_expert), 8);
 }
 
+void relu2_mxfp8_ksplit_packed(
+    const at::Tensor& partial,
+    at::Tensor q,
+    at::Tensor scales,
+    const at::Tensor& counts,
+    int64_t max_rows_per_expert,
+    int64_t intermediate,
+    int64_t k_split) {
+  check_musa(partial, "partial");
+  check_musa(q, "q");
+  check_musa(scales, "scales");
+  check_musa(counts, "counts");
+  TORCH_CHECK(partial.scalar_type() == at::kFloat, "partial must be fp32");
+  TORCH_CHECK(q.scalar_type() == at::kByte, "q must be uint8");
+  TORCH_CHECK(scales.scalar_type() == at::kFloat, "scales must be fp32");
+  TORCH_CHECK(counts.scalar_type() == at::kInt, "counts must be int32");
+  TORCH_CHECK(intermediate % 32 == 0,
+              "intermediate must be divisible by 32");
+  TORCH_CHECK(k_split > 0, "k_split must be positive");
+  const int experts = static_cast<int>(counts.numel());
+  const int rows = experts * static_cast<int>(max_rows_per_expert);
+  TORCH_CHECK(partial.dim() == 3 && partial.size(0) == k_split &&
+                  partial.size(1) == rows && partial.size(2) == intermediate,
+              "partial must be [k_split, rows, intermediate]");
+  TORCH_CHECK(q.numel() == rows * intermediate, "q shape mismatch");
+  TORCH_CHECK(scales.numel() == rows * (intermediate / 32),
+              "scales shape mismatch");
+  musaStream_t stream = at::musa::getCurrentMUSAStream();
+  ergo_musa::relu2_mxfp8_ksplit_packed(
+      partial.data_ptr<float>(), q.data_ptr<uint8_t>(),
+      scales.data_ptr<float>(), rows, static_cast<int>(intermediate),
+      static_cast<int>(k_split), counts.data_ptr<int32_t>(),
+      static_cast<int>(max_rows_per_expert), stream);
+}
+
 void gather_packed_compact(
     const at::Tensor& packed,
     const at::Tensor& counts,
@@ -751,7 +786,8 @@ void w4a8_grouped_m16_n64_ksplit(
     int64_t n,
     int64_t k,
     int64_t k_split,
-    int64_t max_padded) {
+    int64_t max_padded,
+    bool skip_reduce) {
   check_musa(a_q, "a_q");
   check_musa(a_scale, "a_scale");
   check_musa(packed_w, "packed_w");
@@ -803,7 +839,8 @@ void w4a8_grouped_m16_n64_ksplit(
       reinterpret_cast<const k32::grouped_contiguous::Task*>(
           tasks.data_ptr<int32_t>()),
       num_tasks, experts, static_cast<int>(n), static_cast<int>(k),
-      static_cast<int>(k_split), static_cast<int>(max_padded), stream);
+      static_cast<int>(k_split), static_cast<int>(max_padded), stream,
+      skip_reduce);
 }
 
 
@@ -886,6 +923,54 @@ void route_rmsnorm_normalize_packed(
       routes, static_cast<int>(hidden), static_cast<int>(num_experts),
       static_cast<float>(eps), stream, counts.data_ptr<int32_t>(),
       static_cast<int>(max_rows_per_expert));
+}
+
+void route_rmsnorm_normalize_ksplit_packed_bf16(
+    const at::Tensor& partial,
+    const at::Tensor& expert_ids,
+    const at::Tensor& norm_scales,
+    at::Tensor normalized_out,
+    const at::Tensor& counts,
+    int64_t max_rows_per_expert,
+    int64_t hidden,
+    int64_t num_experts,
+    double eps,
+    int64_t k_split) {
+  check_musa(partial, "partial");
+  check_musa(expert_ids, "expert_ids");
+  check_musa(norm_scales, "norm_scales");
+  check_musa(normalized_out, "normalized_out");
+  check_musa(counts, "counts");
+  TORCH_CHECK(partial.scalar_type() == at::kFloat, "partial must be fp32");
+  TORCH_CHECK(expert_ids.scalar_type() == at::kInt,
+              "expert_ids must be int32");
+  TORCH_CHECK(norm_scales.scalar_type() == at::kFloat,
+              "norm_scales must be fp32");
+  TORCH_CHECK(normalized_out.scalar_type() == at::kBFloat16,
+              "normalized_out must be bf16");
+  TORCH_CHECK(counts.scalar_type() == at::kInt, "counts must be int32");
+  TORCH_CHECK(hidden == 8192, "fused packed RMSNorm expects hidden=8192");
+  TORCH_CHECK(k_split > 0, "k_split must be positive");
+  const int experts = static_cast<int>(counts.numel());
+  const int routes = experts * static_cast<int>(max_rows_per_expert);
+  TORCH_CHECK(partial.dim() == 3 && partial.size(0) == k_split &&
+                  partial.size(1) == routes && partial.size(2) == hidden,
+              "partial must be [k_split, rows, hidden]");
+  TORCH_CHECK(expert_ids.numel() == routes, "expert_ids shape mismatch");
+  TORCH_CHECK(norm_scales.dim() == 2 && norm_scales.size(0) == num_experts &&
+                  norm_scales.size(1) == hidden,
+              "norm_scales must be [num_experts, hidden]");
+  TORCH_CHECK(normalized_out.numel() == routes * hidden,
+              "normalized_out shape mismatch");
+  musaStream_t stream = at::musa::getCurrentMUSAStream();
+  ergo_musa::route_rmsnorm_normalize_ksplit_bf16(
+      partial.data_ptr<float>(), expert_ids.data_ptr<int32_t>(),
+      norm_scales.data_ptr<float>(),
+      reinterpret_cast<__mt_bfloat16*>(normalized_out.data_ptr()),
+      routes, static_cast<int>(hidden), static_cast<int>(num_experts),
+      static_cast<float>(eps), static_cast<int>(k_split),
+      counts.data_ptr<int32_t>(), static_cast<int>(max_rows_per_expert),
+      stream);
 }
 
 void route_rmsnorm_normalize_packed_bf16(
@@ -1059,6 +1144,13 @@ TORCH_LIBRARY(ergo_musa, m) {
       "relu2_mxfp8_packed_noact", torch::kMUSA,
       &relu2_mxfp8_packed_noact);
   m.def(
+      "relu2_mxfp8_ksplit_packed(Tensor partial, Tensor(a!) q, "
+      "Tensor(b!) scales, Tensor counts, int max_rows_per_expert, "
+      "int intermediate, int k_split) -> ()");
+  m.impl(
+      "relu2_mxfp8_ksplit_packed", torch::kMUSA,
+      &relu2_mxfp8_ksplit_packed);
+  m.def(
       "gather_packed_compact(Tensor packed, Tensor counts, "
       "Tensor src_offsets, Tensor dst_offsets, Tensor(a!) compact, "
       "Tensor(b!) compact_ids, int max_rows, int hidden) -> ()");
@@ -1124,7 +1216,7 @@ TORCH_LIBRARY(ergo_musa, m) {
       "Tensor packed_w, Tensor w_scale, Tensor expert_rows, "
       "Tensor input_row_offsets, Tensor output_row_offsets, Tensor tasks, "
       "Tensor(a!) partial, Tensor(b!) output, int n, int k, int k_split, "
-      "int max_padded) -> ()");
+      "int max_padded, bool skip_reduce) -> ()");
   m.impl(
       "w4a8_grouped_m16_n64_ksplit", torch::kMUSA,
       &w4a8_grouped_m16_n64_ksplit);
@@ -1142,6 +1234,14 @@ TORCH_LIBRARY(ergo_musa, m) {
   m.impl(
       "route_rmsnorm_normalize_packed", torch::kMUSA,
       &route_rmsnorm_normalize_packed);
+  m.def(
+      "route_rmsnorm_normalize_ksplit_packed_bf16(Tensor partial, "
+      "Tensor expert_ids, Tensor norm_scales, Tensor(a!) normalized_out, "
+      "Tensor counts, int max_rows_per_expert, int hidden, int num_experts, "
+      "float eps, int k_split) -> ()");
+  m.impl(
+      "route_rmsnorm_normalize_ksplit_packed_bf16", torch::kMUSA,
+      &route_rmsnorm_normalize_ksplit_packed_bf16);
   m.def(
       "route_rmsnorm_normalize_packed_bf16(Tensor expert_out, "
       "Tensor expert_ids, Tensor norm_scales, Tensor(a!) normalized_out, "

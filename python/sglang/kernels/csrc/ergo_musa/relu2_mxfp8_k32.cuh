@@ -141,6 +141,86 @@ __global__ void relu2_mxfp8_k32_multi_kernel(
       __musa_cvt_float_to_fp8(normalized, __MT_SATFINITE, __MT_E4M3);
 }
 
+
+// Fused K-split reduction + ReLU^2 + MXFP8 quantization for the packed
+// low-latency layout.  The split loop keeps the same FP32 order as
+// w4a8_ksplit_reduce_kernel, so the result is bit-identical to the separate
+// reduce + relu2_mxfp8_packed_noact sequence.
+template <int GROUPS_PER_BLOCK>
+__global__ void relu2_mxfp8_ksplit_packed_kernel(
+    const float* __restrict__ partial,
+    uint8_t* __restrict__ q,
+    float* __restrict__ scales,
+    int rows,
+    int intermediate,
+    int k_split,
+    const int* counts = nullptr,
+    int max_rows_per_expert = 0) {
+  constexpr int kGroupWidth = 32;
+  const int groups = intermediate / kGroupWidth;
+  const int blocks_per_row = groups / GROUPS_PER_BLOCK;
+  const int row = blockIdx.x / blocks_per_row;
+  const int group_base = (blockIdx.x % blocks_per_row) * GROUPS_PER_BLOCK;
+  const int local_group = threadIdx.x / kGroupWidth;
+  const int lane = threadIdx.x % kGroupWidth;
+  const int group = group_base + local_group;
+  const int column = group * kGroupWidth + lane;
+  __shared__ float values[GROUPS_PER_BLOCK * kGroupWidth];
+  __shared__ float shared_scale[GROUPS_PER_BLOCK];
+  if (row >= rows || group >= groups) return;
+  if (counts != nullptr) {
+    const int expert = row / max_rows_per_expert;
+    const int slot = row - expert * max_rows_per_expert;
+    if (slot >= counts[expert]) return;
+  }
+
+  float sum = 0.0f;
+#pragma unroll
+  for (int split = 0; split < k_split; ++split) {
+    sum += partial[(split * rows + row) * intermediate + column];
+  }
+  const float value = ergo_relu2_bf16(sum);
+  values[local_group * kGroupWidth + lane] = value;
+  __syncthreads();
+
+  if (lane == 0) {
+    float absmax = kErgoAmaxFloor;
+#pragma unroll
+    for (int i = 0; i < kGroupWidth; ++i) {
+      absmax = fmaxf(absmax, fabsf(values[local_group * kGroupWidth + i]));
+    }
+    shared_scale[local_group] = absmax * (1.0f / kErgoFp8Max);
+    scales[row * groups + group] = shared_scale[local_group];
+  }
+  __syncthreads();
+
+  const float normalized = values[local_group * kGroupWidth + lane]
+      * (1.0f / shared_scale[local_group]);
+  q[row * intermediate + column] =
+      __musa_cvt_float_to_fp8(normalized, __MT_SATFINITE, __MT_E4M3);
+}
+
+inline void relu2_mxfp8_ksplit_packed(
+    const float* partial,
+    uint8_t* q,
+    float* scales,
+    int rows,
+    int intermediate,
+    int k_split,
+    const int* counts,
+    int max_rows_per_expert,
+    musaStream_t stream = 0) {
+  constexpr int kGroupsPerBlock = 8;
+  const int groups = intermediate / kActivationGroup;
+  if (groups % kGroupsPerBlock != 0) {
+    throw std::invalid_argument("K32 groups must be divisible by 8");
+  }
+  relu2_mxfp8_ksplit_packed_kernel<kGroupsPerBlock>
+      <<<rows * (groups / kGroupsPerBlock), 32 * kGroupsPerBlock, 0, stream>>>(
+          partial, q, scales, rows, intermediate, k_split, counts,
+          max_rows_per_expert);
+}
+
 inline void relu2_mxfp8_k32(
     const float* up,
     float* activated_out,

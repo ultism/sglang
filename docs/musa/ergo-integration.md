@@ -894,9 +894,8 @@ G=16 复测略差，保留 G=8。
 BF16 AllReduce 58 ms、Elementwise 24 ms、LL dispatch 21 ms、
 Router GEMM 17 ms、AllGather 11 ms。下一步按收益排序：
 
-1. **融合 K-split reduce**：当前 W13/W2 归并约 11.9 ms/步。把
-   W13 的 split 归并与 ReLU²+量化融合、W2 的 split 归并与 RMSNorm
-   融合，可少一轮全局读写和 kernel launch。
+1. **融合 K-split reduce**：W13 归并已融进 ReLU²+量化、W2 归并已
+   融进 RMSNorm，消除了独立归并 kernel 和 FP32 中间写回；详见下节。
 2. **combine/rank 均衡**：combine 约 21% 且主要含等待；需要在线或
    周期性负载均衡，而不是继续改归并算法。
 3. **AllReduce 等待归因**：58 ms 中有实际通信，也有前几层 rank
@@ -934,3 +933,37 @@ shared expert 还发现一个实现细节：`RowParallelLinear` 对非 `"tp"`
 因此 AllReduce 不是简单的“把 TP16 改成 TP4”：draft 对原归约顺序
 形成的数值轨迹很敏感。后续若再动这里，必须同时做 target/draft
 一致性或接受率验收，不能只看通信耗时。
+
+### K-split 归并融合（2026-12-14）
+
+第一优先级已落地：把 W13/W2 的 K-split 归并与后处理融合，保留
+原 split 循环的 FP32 求和顺序和后续逐元素算术。
+
+- **W13**：`relu2_mxfp8_ksplit_packed` 直接从 partial plane 按
+  split 顺序归并，再执行 ReLU²、K32 absmax、scale 和 FP8 量化；
+  不再写 `w13_out`，也不再单独启动 reduce kernel。
+- **W2**：`route_rmsnorm_normalize_ksplit_packed_bf16` 直接从
+  partial plane 归并，再按原 RMSNorm 的行内归约顺序归一化并写
+  BF16；不再写 `w2_out`，也不再单独启动 reduce kernel。
+- `w4a8_grouped_m16_n64_ksplit` 增加 `skip_reduce` 参数；非融合
+  路径仍保留原独立归并。
+
+**逐位验证**：`tools/ergo/test_fused_ksplit.py` 在 max_rows=16/64、
+empty/uniform/random/hot/dense 五种路由分布、对应 W13/W2 split
+组合下，比较融合路径与原“独立归并 + 量化/RMSNorm”路径，最终
+BF16 输出全部 `torch.equal`，max_diff=0。
+
+**性能**：隔离 W4A8 路径上，融合相对独立归并通常快约 0–3%，
+个别稀疏形状约 1.08×；空路由 max_rows=64 约 1.48×。端到端收益
+较小但稳定，且不改变输出：
+
+| prompt | 并发 | 融合前热轮 | 融合后热轮 |
+| --- | --- | --- | --- |
+| real48 | 2 | 33.01 token/s | **33.79 token/s** |
+| real48 | 4 | 48.85 token/s | **49.94 token/s** |
+| count | 2 | 35.48 token/s | **36.32 token/s** |
+| count | 4 | 62.56 token/s | **63.83 token/s** |
+| repeat | 2 | 36.10 token/s | **36.85 token/s** |
+| repeat | 4 | 66.14 token/s | **67.89 token/s** |
+
+六组 capture 的公共前缀 logprob 对拍指标与融合前完全一致。

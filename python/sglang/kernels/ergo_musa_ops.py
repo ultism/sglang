@@ -54,6 +54,7 @@ relu2_mxfp8_dynamic = torch.ops.ergo_musa.relu2_mxfp8_dynamic
 relu2_mxfp8_dynamic_noact = torch.ops.ergo_musa.relu2_mxfp8_dynamic_noact
 relu2_mxfp8_packed = torch.ops.ergo_musa.relu2_mxfp8_packed
 relu2_mxfp8_packed_noact = torch.ops.ergo_musa.relu2_mxfp8_packed_noact
+relu2_mxfp8_ksplit_packed = torch.ops.ergo_musa.relu2_mxfp8_ksplit_packed
 route_layout = torch.ops.ergo_musa.route_layout
 build_tasks = torch.ops.ergo_musa.build_tasks
 scatter_rows = torch.ops.ergo_musa.scatter_rows
@@ -65,6 +66,9 @@ route_rmsnorm_normalize = torch.ops.ergo_musa.route_rmsnorm_normalize
 route_rmsnorm_normalize_packed = torch.ops.ergo_musa.route_rmsnorm_normalize_packed
 route_rmsnorm_normalize_packed_bf16 = (
     torch.ops.ergo_musa.route_rmsnorm_normalize_packed_bf16
+)
+route_rmsnorm_normalize_ksplit_packed_bf16 = (
+    torch.ops.ergo_musa.route_rmsnorm_normalize_ksplit_packed_bf16
 )
 w4a8_grouped_m16_n64 = torch.ops.ergo_musa.w4a8_grouped_m16_n64
 w4a8_grouped_m16_n64_ksplit = torch.ops.ergo_musa.w4a8_grouped_m16_n64_ksplit
@@ -86,6 +90,7 @@ __all__ = [
     "relu2_mxfp8_dynamic_noact",
     "relu2_mxfp8_packed",
     "relu2_mxfp8_packed_noact",
+    "relu2_mxfp8_ksplit_packed",
     "route_layout",
     "build_tasks",
     "scatter_rows",
@@ -96,6 +101,7 @@ __all__ = [
     "route_rmsnorm_normalize",
     "route_rmsnorm_normalize_packed",
     "route_rmsnorm_normalize_packed_bf16",
+    "route_rmsnorm_normalize_ksplit_packed_bf16",
     "w4a8_grouped_m16_n64",
     "w4a8_grouped_m16_n64_ksplit",
     "w4a8_grouped_m16_pair_m",

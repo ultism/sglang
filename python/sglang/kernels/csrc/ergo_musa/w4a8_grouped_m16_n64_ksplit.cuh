@@ -182,7 +182,7 @@ inline void launch_m16_n64_ksplit(
     const int* expert_rows, const int* input_row_offsets,
     const int* output_row_offsets, const Task* tasks, int task_count,
     int experts, int n_total, int k_total, int k_split, int max_padded,
-    musaStream_t stream) {
+    musaStream_t stream, bool skip_reduce = false) {
   if (n_total <= 0 || n_total % 64 != 0 || k_total % 32 != 0 ||
       experts <= 0 || task_count < 0 || k_split <= 0 ||
       (k_total / 32) % k_split != 0) {
@@ -194,11 +194,13 @@ inline void launch_m16_n64_ksplit(
             a_q, packed_w, a_scale, w_scale, partial, expert_rows,
             input_row_offsets, output_row_offsets, tasks, experts, n_total,
             k_total, k_split, max_padded);
-    const int max_rows = max_padded / experts;
-    const int total = experts * max_rows * n_total;
-    w4a8_ksplit_reduce_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
-        partial, output, expert_rows, output_row_offsets, experts, n_total,
-        k_split, max_padded);
+    if (!skip_reduce) {
+        const int max_rows = max_padded / experts;
+        const int total = experts * max_rows * n_total;
+        w4a8_ksplit_reduce_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
+            partial, output, expert_rows, output_row_offsets, experts, n_total,
+            k_split, max_padded);
+    }
   }
 }
 

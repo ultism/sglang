@@ -148,6 +148,88 @@ __global__ void route_rmsnorm_normalize_bf16_kernel(
   }
 }
 
+
+// Fused K-split reduction + packed-row RMSNorm.  The split loop and the
+// per-row reduction order match w4a8_ksplit_reduce_kernel followed by
+// route_rmsnorm_normalize_bf16_kernel, so the BF16 output is bit-identical.
+__global__ void route_rmsnorm_normalize_ksplit_bf16_kernel(
+    const float* __restrict__ partial,
+    const int32_t* expert_ids,
+    const float* norm_scales,
+    __mt_bfloat16* normalized_out,
+    int routes,
+    int hidden,
+    int num_experts,
+    float eps,
+    int k_split,
+    const int* counts = nullptr,
+    int max_rows_per_expert = 0) {
+  __shared__ float reduce[kRouteThreads];
+  const int route = blockIdx.x;
+  const int tid = threadIdx.x;
+  if (route >= routes) return;
+
+  const int expert = expert_ids[route];
+  if (expert < 0 || expert >= num_experts) {
+    for (int col = tid; col < hidden; col += kRouteThreads) {
+      normalized_out[route * hidden + col] = __mt_bfloat16(0.0f);
+    }
+    return;
+  }
+  if (counts != nullptr) {
+    const int slot = route - expert * max_rows_per_expert;
+    if (slot >= counts[expert]) return;
+  }
+
+  float values[kRouteColsPerThread];
+  float partial_sum = 0.0f;
+#pragma unroll
+  for (int i = 0; i < kRouteColsPerThread; ++i) {
+    const int col = tid + i * kRouteThreads;
+    float sum = 0.0f;
+#pragma unroll
+    for (int split = 0; split < k_split; ++split) {
+      sum += partial[(split * routes + route) * hidden + col];
+    }
+    values[i] = route_round_bf16(sum);
+    partial_sum += values[i] * values[i];
+  }
+  reduce[tid] = partial_sum;
+  __syncthreads();
+  for (int offset = kRouteThreads / 2; offset > 0; offset >>= 1) {
+    if (tid < offset) reduce[tid] += reduce[tid + offset];
+    __syncthreads();
+  }
+  const float rstd = rsqrtf(reduce[0] / static_cast<float>(hidden) + eps);
+  __syncthreads();
+
+#pragma unroll
+  for (int i = 0; i < kRouteColsPerThread; ++i) {
+    const int col = tid + i * kRouteThreads;
+    const float scale = norm_scales[expert * hidden + col];
+    normalized_out[route * hidden + col] =
+        __mt_bfloat16(route_round_bf16(values[i] * rstd * scale));
+  }
+}
+
+inline void route_rmsnorm_normalize_ksplit_bf16(
+    const float* partial,
+    const int32_t* expert_ids,
+    const float* norm_scales,
+    __mt_bfloat16* normalized_out,
+    int routes,
+    int hidden,
+    int num_experts,
+    float eps,
+    int k_split,
+    const int* counts = nullptr,
+    int max_rows_per_expert = 0,
+    musaStream_t stream = 0) {
+  route_rmsnorm_normalize_ksplit_bf16_kernel<<<routes, kRouteThreads, 0, stream>>>(
+      partial, expert_ids, norm_scales, normalized_out, routes, hidden,
+      num_experts, eps, k_split, counts, max_rows_per_expert);
+}
+
 // One CTA per token. Invalid routes are forced to zero before this stage, so
 // they contribute nothing even when the caller's route_weights are nonzero.
 // THREADS is tunable: more threads hide the top_k serial reads better, but
