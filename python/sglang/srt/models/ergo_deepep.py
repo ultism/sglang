@@ -66,6 +66,22 @@ def _prefill_max_tokens() -> int:
     return int(os.environ.get("SGLANG_ERGO_DEEPEP_PREFILL_MAX_TOKENS", "128"))
 
 
+def verify_low_latency_capacity(total_tokens: int, world: int) -> int:
+    """Return the low-latency dispatch capacity for one verify batch.
+
+    The default follows the actual per-rank token shard.  The old fixed
+    capacity-4 floor remains available for A/B diagnosis; single-token decode
+    keeps its historical capacity of one in either mode.
+    """
+    total_tokens = int(total_tokens)
+    world = int(world)
+    per_rank = max(1, (total_tokens + world - 1) // world)
+    fixed = int(os.environ.get("SGLANG_ERGO_VERIFY_FIXED_CAPACITY", "0"))
+    if fixed > 0 and total_tokens > world:
+        return max(per_rank, fixed)
+    return per_rank
+
+
 def ensure_low_latency_capacity(
     capacity: int,
     hidden_size: int,

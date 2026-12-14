@@ -1221,9 +1221,10 @@ class ErgoMoE(nn.Module):
         use_verify_decode = (
             is_target_verify
             and os.environ.get("SGLANG_ERGO_TARGET_VERIFY_DECODE", "0") == "1"
-            # All verify batch sizes share one fixed low-latency capacity
-            # (4 tokens per rank).  MUSA DeepEP hangs when a buffer switches
-            # down to a smaller capacity between calls.
+            # Verify batch sizes use their actual per-rank low-latency
+            # capacity.  MUSA DeepEP hangs when a buffer switches down to a
+            # smaller capacity between calls, so the graph runner prepares it
+            # outside capture/replay.
             and positions is not None
             and positions.shape[0] <= 4 * self.experts.ep_size
         )
@@ -1298,7 +1299,10 @@ class ErgoMoE(nn.Module):
                         tokens_are_sharded=token_sharded,
                     )
         elif use_deepep_decode:
-            from sglang.srt.models.ergo_deepep import deepep_low_latency_forward
+            from sglang.srt.models.ergo_deepep import (
+                deepep_low_latency_forward,
+                verify_low_latency_capacity,
+            )
 
             with _profile_region("ergo_deepep_dispatch_combine"):
                 routed = deepep_low_latency_forward(
@@ -1308,11 +1312,13 @@ class ErgoMoE(nn.Module):
                     self.experts.dispatch_num_experts,
                     self.experts.forward_packed,
                     max_verify_tokens if use_verify_decode else max_decode_tokens,
+                    # The graph runner cleans the shared low-latency buffer
+                    # outside capture/replay when the batch shape changes, so
+                    # verify can use its actual per-rank token count instead
+                    # of the old fixed capacity-4 floor.
                     min_capacity=(
-                        (
-                            1
-                            if positions.shape[0] <= self.experts.ep_size
-                            else 4
+                        verify_low_latency_capacity(
+                            positions.shape[0], self.experts.ep_size
                         )
                         if use_verify_decode
                         else 1
@@ -1637,9 +1643,12 @@ class ErgoForCausalLM(nn.Module):
                 )
                 from sglang.srt.runtime_context import get_parallel
 
+                from sglang.srt.models.ergo_deepep import (
+                    verify_low_latency_capacity,
+                )
+
                 world = int(get_parallel().moe_ep_size)
-                per_rank = max(1, (total_tokens + world - 1) // world)
-                capacity = 1 if total_tokens <= world else max(4, per_rank)
+                capacity = verify_low_latency_capacity(total_tokens, world)
         elif mode.is_decode():
             capacity = 1
         else:

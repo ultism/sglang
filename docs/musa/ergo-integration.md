@@ -567,8 +567,8 @@ DeepEP low-latency buffer 不能在调用间把
 `num_max_dispatch_tokens_per_rank` 调小：bs=2 用 capacity 2 后，再回到
 bs=1 的 capacity 1 会挂死。现在 target verify 的 bs=1–4 全部走
 decode low-latency，并通过 graph runner 的 `load_batch` 在 graph 外
-按需 `clean_low_latency_buffer`：bs=1 用 capacity 1，bs=2–4 用
-capacity 4；prefill 仍用 128。捕获和回放均验证通过，普通非投机
+按需 `clean_low_latency_buffer`：bs=1 用 capacity 1，bs=2/3/4 分别用
+capacity 2/2/3；prefill 仍用 128。捕获和回放均验证通过，普通非投机
 decode 仍保持原 capacity 1。
 
 | 并发（2065-token 真实 prompt，各 64 token） | capacity 2、bs=4 回退 prefill | **graph 外切换 capacity，bs=1–4 decode LL** |
@@ -967,3 +967,69 @@ BF16 输出全部 `torch.equal`，max_diff=0。
 | repeat | 4 | 66.14 token/s | **67.89 token/s** |
 
 六组 capture 的公共前缀 logprob 对拍指标与融合前完全一致。
+
+### verify capacity 自适应与 combine 负结果（2026-12-14）
+
+第二优先级先压缩 verify 的固定 capacity。此前 bs=2/3/4 统一按每
+rank 4 个 token 预留，实际每 rank 分别只有 2/2/3 个 token。现在
+`verify_low_latency_capacity()` 默认按
+`ceil(total_tokens / 16)` 取 capacity；graph runner 仍在 capture/replay
+外按需清理共享 low-latency buffer。需要复现实验时可设
+`SGLANG_ERGO_VERIFY_FIXED_CAPACITY=4` 恢复旧下限，默认值为 0。
+
+| verify batch | 每 rank token | 旧 capacity | 新 capacity | packed max_rows |
+| --- | --- | --- | --- | --- |
+| bs=1 | 1 | 1 | 1 | 16 |
+| bs=2 | 2 | 4 | **2** | **32** |
+| bs=3 | 2 | 4 | **2** | **32** |
+| bs=4 | 3 | 4 | **3** | **48** |
+
+同时把 packed W4A8 默认 split 的阈值从 `max_rows <= 32` 改为
+`<= 16`，使 bs=2/3/4 继续使用原来的 W13/W2 split 16/8，bs=1 继续
+使用 8/4。也就是说，这次只缩小实际槽位，不改变各档 K-split 策略。
+
+**收益来源**：缩小 packed 槽位、量化行数和部分 task grid。需要明确
+的是，DeepEP combine 的发送量由 layout 中真实 `num_tokens_to_send`
+决定，capacity 不是实际 RDMA 字节数；因此不能把这次收益解释成
+“combine 通信量减半”。同口径 bs=4 冷请求 profile 中：
+
+| 指标 | 固定 capacity 4 | 自适应 capacity | 变化 |
+| --- | --- | --- | --- |
+| verify wall | 400.303 ms | **399.456 ms** | -0.847 ms |
+| W4A8 GEMM | 132.424 ms | **131.122 ms** | -1.302 ms |
+| W13 input quant | 6.655 ms | **5.192 ms** | -1.463 ms |
+| W2 ReLU²+quant | 3.508 ms | **2.858 ms** | -0.650 ms |
+| LL combine（含等待） | 81.707 ms | 84.377 ms | +2.670 ms |
+| BF16 AllReduce（含等待） | 58.668 ms | 60.740 ms | +2.072 ms |
+
+combine/AllReduce 的波动属于跨 rank 等待，未观察到随 capacity 缩小
+而下降；端到端收益主要来自 W4A8/量化和并发调度。
+
+最终热态矩阵（每请求 64 token，round 2）：
+
+| prompt | 并发 | 第一优先级后 | 第二优先级 capacity 后 |
+| --- | --- | --- | --- |
+| real48 | 2 | 33.79 token/s | **34.77 token/s** |
+| real48 | 4 | 49.94 token/s | **50.59 token/s** |
+| count | 2 | 36.32 token/s | **37.16 token/s** |
+| count | 4 | 63.83 token/s | **64.72 token/s** |
+| repeat | 2 | 36.85 token/s | **37.71 token/s** |
+| repeat | 4 | 67.89 token/s | **68.86 token/s** |
+
+六组 capture 的公共前缀 logprob 对拍指标与上一版完全一致；各请求
+接受长度不变。bs=1/2/4 切换两轮共 12 批全部完成。
+
+**combine/rank 方向本轮两个负结果：**
+
+1. `SGLANG_ERGO_DECODE_REPLICA_SPREAD=2`：按专家轮转到冗余副本后，
+   bs=4 冷请求 profile 的 W4A8 从 132.4 ms 降到 123.3 ms，但 LL
+   combine 从 81.7 ms 增至 95.7 ms，Elementwise 也增加；热态矩阵
+   real48 2/4 并发降到 33.47/49.38 token/s。现有冗余副本集中且
+   跨 rank 等待更大，已回退。
+2. shared expert 与 DeepEP combine/dispatch 的 async overlap：两种
+   版本都能完成 graph capture/replay，smoke 和接受率正常，但热态
+   矩阵基本持平或略慢，未形成稳定收益；相关代码已移除，不保留
+   额外 stream/event 复杂度。
+
+因此第二优先级保留 capacity 自适应；combine 仍需在线负载均衡或
+更底层的通信聚合，不能靠调 capacity 或简单副本轮转解决。

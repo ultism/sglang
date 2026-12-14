@@ -615,14 +615,14 @@ def w4a8_packed_expert_forward(
         ksplit_w13 = int(
             os.environ.get(
                 "SGLANG_ERGO_W4A8_PACKED_W13_SPLIT",
-                "8" if max_rows <= 32 else "16",
+                "8" if max_rows <= 16 else "16",
             )
         )
     if ksplit_w2 is None:
         ksplit_w2 = int(
             os.environ.get(
                 "SGLANG_ERGO_W4A8_PACKED_W2_SPLIT",
-                "4" if max_rows <= 32 else "8",
+                "4" if max_rows <= 16 else "8",
             )
         )
     w13_split = ksplit_w13
