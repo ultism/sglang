@@ -283,7 +283,3 @@ artifacts/
 
 # Internal, non-published docs
 internal-docs/
-
-# Ergo MUSA runtime assets staged only for the dedicated image build
-/mtshmem
-/libmtml.so

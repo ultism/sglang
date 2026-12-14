@@ -15,7 +15,10 @@ FROM ${BASE_IMAGE}
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 WORKDIR /workspace/sglang
-COPY . .
+# Copy only the source trees needed at runtime.  Keeping the staged runtime
+# assets out of this COPY avoids a duplicate 876 MiB MTSHMEM layer.
+COPY python ./python
+COPY tools ./tools
 
 # Runtime assets that are not stored in git.  Prepare them in the build
 # context before building:
