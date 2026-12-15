@@ -99,6 +99,41 @@ class MusaSchedulerMetadataSlot:
 
 SchedulerMetadataBatch: TypeAlias = Union["ForwardBatch", MusaSchedulerMetadataBatch]
 
+
+def _real_token_rows(forward_batch, total_rows: int) -> int:
+    """Rows that carry real tokens when DP/MLP-sync padded the batch."""
+    real = getattr(forward_batch, "_original_num_tokens", None)
+    if isinstance(real, int) and 0 < real < total_rows:
+        return real
+    return total_rows
+
+
+def _slice_write_loc(write_loc: KVWriteLoc, rows: int) -> KVWriteLoc:
+    if rows >= write_loc.loc.shape[0]:
+        return write_loc
+    window_locs = write_loc.window_locs
+    if window_locs is not None:
+        window_locs = {
+            name: loc[:rows] if loc.shape[0] > rows else loc
+            for name, loc in window_locs.items()
+        }
+    return KVWriteLoc(
+        write_loc.loc[:rows],
+        full_loc=None if write_loc.full_loc is None else write_loc.full_loc[:rows],
+        physical=write_loc.physical,
+        window_locs=window_locs,
+    )
+
+
+def _pad_token_rows(value: torch.Tensor, total_rows: int) -> torch.Tensor:
+    if value.shape[0] >= total_rows:
+        return value
+    return torch.cat(
+        [value, value.new_zeros(total_rows - value.shape[0], *value.shape[1:])],
+        dim=0,
+    )
+
+
 # Canonical scheduler-metadata attributes. Graph capture/replay (`_append_graph_metadata_slots`)
 # and `_clear_cp_scheduler_metadata` both consume these lists, so adding or
 # clearing a slot cannot drift apart from the refresh path.
@@ -1651,6 +1686,15 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
         if q.numel() == 0:
             return q.new_empty((0, layer.tp_q_head_num * layer.v_head_dim))
 
+        total_q_rows = q.shape[0]
+        real_q_rows = _real_token_rows(forward_batch, total_q_rows)
+        # DP/MLP-sync appends dummy rows to the local batch.  The varlen
+        # kvcache call only writes rows covered by cu_seqlens_q, so its
+        # torch.empty output would leave those rows uninitialized; the dummy
+        # K/V rows would also be written to slot 0, the reserved padded page.
+        # Keep both the KV write and the attention call on real rows, then
+        # restore the padded shape with zeros below.
+
         if k is not None:
             assert v is not None
 
@@ -1668,14 +1712,18 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
                         self.runner_ids, self.forward_metadata.swa_out_cache_loc
                     ),
                 )
+                if not layer.is_cross_attention:
+                    write_loc = _slice_write_loc(write_loc, real_q_rows)
                 if not self.use_mla:
                     k_scale = k_descale if self.kv_cache_is_mxfp8 else layer.k_scale
                     v_scale = v_descale if self.kv_cache_is_mxfp8 else layer.v_scale
+                    k_write = k if layer.is_cross_attention else k[:real_q_rows]
+                    v_write = v if layer.is_cross_attention else v[:real_q_rows]
                     self.token_to_kv_pool.set_kv_buffer(
                         layer,
                         write_loc,
-                        k,
-                        v,
+                        k_write,
+                        v_write,
                         k_scale,
                         v_scale,
                     )
@@ -1978,8 +2026,15 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
             elif self._needs_no_mla_kvcache_scheduler_metadata(
                 forward_batch, is_cross_attention=layer.is_cross_attention
             ):
+                q_for_kernel = (
+                    q[:real_q_rows]
+                    if real_q_rows < total_q_rows and not use_cascade_attn
+                    else q
+                )
                 result = flash_attn_with_kvcache(
-                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    q=q_for_kernel.contiguous().view(
+                        -1, layer.tp_q_head_num, layer.head_dim
+                    ),
                     k_cache=key_cache,
                     v_cache=value_cache,
                     page_table=page_table,
@@ -2055,6 +2110,11 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
                 )
             else:
                 o = result
+                if real_q_rows < total_q_rows:
+                    if isinstance(o, tuple):
+                        o = (_pad_token_rows(o[0], total_q_rows), *o[1:])
+                    else:
+                        o = _pad_token_rows(o, total_q_rows)
         else:
             if (
                 forward_batch.attn_attend_prefix_cache is not None
