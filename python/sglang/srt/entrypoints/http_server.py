@@ -2752,15 +2752,41 @@ def _execute_server_warmup(server_args: ServerArgs):
     warmup_timeout = envs.SGLANG_WARMUP_TIMEOUT.get()
     try:
         if get_disagg().disaggregation_mode == "null":
-            res = requests.post(
-                url + request_name,
-                json=json_data,
-                headers=headers,
-                timeout=warmup_timeout if warmup_timeout > 0 else 600,
-                verify=ssl_verify,
-            )
-            assert res.status_code == 200, f"{res.text}"
-            _mark_server_up(server_args)
+            if envs.SGLANG_WARMUP_ALL_DP_RANKS.get() and get_parallel().num_dp_ranks > 1:
+                status_codes = asyncio.run(
+                    _send_disaggregation_warmup_requests(
+                        url=url,
+                        headers=headers,
+                        ssl_verify=ssl_verify,
+                        timeout=warmup_timeout if warmup_timeout > 0 else 1800,
+                        vlm_warmup=vlm_warmup,
+                    )
+                )
+                failed_status_codes = [code for code in status_codes if code != 200]
+                if failed_status_codes:
+                    logger.error(
+                        "DP-rank warmup failed, status codes: %s",
+                        failed_status_codes,
+                    )
+                    _global_state.tokenizer_manager.server_status = (
+                        ServerStatus.UnHealthy
+                    )
+                else:
+                    logger.info(
+                        "Warmup requests completed for all %s DP ranks",
+                        get_parallel().num_dp_ranks,
+                    )
+                    _mark_server_up(server_args)
+            else:
+                res = requests.post(
+                    url + request_name,
+                    json=json_data,
+                    headers=headers,
+                    timeout=warmup_timeout if warmup_timeout > 0 else 600,
+                    verify=ssl_verify,
+                )
+                assert res.status_code == 200, f"{res.text}"
+                _mark_server_up(server_args)
 
         else:
             logger.info(f"Start of pd disaggregation warmup ...")

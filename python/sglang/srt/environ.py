@@ -387,6 +387,9 @@ class Envs:
     # In seconds. If a warmup forward batch takes longer than this, the server will crash to prevent hanging.
     # Recommend to increase warmup timeout to 1800 to accommodate some kernel JIT precache e.g. deep gemm
     SGLANG_WARMUP_TIMEOUT = EnvFloat(-1)
+    # Warm each attention-DP rank with its own request instead of one batched
+    # request, so per-rank JIT kernels are compiled before traffic arrives.
+    SGLANG_WARMUP_ALL_DP_RANKS = EnvBool(False)
     # Largest M the startup bf16 GEMM warmup covers (the prefill chunk; about
     # 13 s of startup on K3.1); 0 disables it. Unset defaults to 16384 for
     # Kimi-K3.1 on non-ROCm CUDA devices and 0 elsewhere.
