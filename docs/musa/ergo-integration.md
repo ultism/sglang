@@ -1089,7 +1089,7 @@ DP 的请求槽位数小于 attention-TP 对齐宽度，decode graph 的
 `SGLANG_ERGO_DECODE_STATIC_LP_BYPASS_TOKENS` 提到 32，避免较大
 batch 落回 all-reduce EP。
 
-四机 bring-up、logits/接受率对拍、800K 与冷/热性能结果待补。
+四机 bring-up、logits/接受率对拍、800K 与冷/热性能结果见后续章节。
 
 ### 四机 DP4 正确性修复与当前基线（2026-12-15）
 
@@ -1130,8 +1130,8 @@ batch 落回 all-reduce EP。
 当前最终启动配置使用 `--ep-dispatch-algorithm lp`、
 `SGLANG_ERGO_DECODE_SHARED_SP=1`、纯 SP shared expert、
 `SGLANG_ERGO_W4A8_PACKED_COMPACT=0`（非 compact 对照）以及
-`SGLANG_ERGO_DEEPEP_PREFILL_MAX_TOKENS=1`。DSpark、800K、冷/热性能
-矩阵和 GPUStack 纳管仍待补。
+`SGLANG_ERGO_DEEPEP_PREFILL_MAX_TOKENS=1`。DSpark、800K 与冷/热性能矩阵
+已补，GPUStack 32 卡纳管待补。
 
 ### 四机 DSpark 与 logits 对拍（2026-12-15）
 
@@ -1170,3 +1170,66 @@ DSpark verify 链路可用；长 prefill 仍约 29.8 分钟，性能优化需单
 复现文件在远端 `/tmp/opencode/dspark32_capture.json`、
 `baseline32_capture.json`、`dspark32_compare.json`、
 `dspark32_long720k.json`。
+
+### DSpark 长 prompt suffix prefill NaN 修复（2026-12-15）
+
+DP4 + DSpark + target FP8 KV 下，2065-token prompt 被切成 2048+17 两段。
+只要先执行过一次 target verify，下一次 suffix prefill 的第 4 层（Ergo 第一个
+SWA 层）就会把 17 个真实 token 的 attention 输出写成 NaN，首 token 变成 0，
+接受长度从 8.0 塌到约 1.14。相同请求在非投机 FP8 KV、DSpark BF16 KV 下均正常，
+因此不是 DP attention 本身，也不是 DSpark accept/verify 的索引错误。
+
+根因是两个条件叠加：
+
+1. **DP/MLP-sync 的 padding 行产生未初始化 attention 输出。** verify 的 9 个
+   真实 token 会被 pad 到 16 行。MUSA FA3 的 varlen kvcache 调用只写
+   `cu_seqlens_q` 覆盖的真实行，`torch.empty` 的 padding 输出没有初始化；
+   这些垃圾值在后续层变成 Inf/NaN。
+2. **padding K/V 写进 physical page 0，又被 FP8 LSU 尾 tile 读回。**
+   `out_cache_loc` 的 padding 槽为 0，原实现把 padding K/V 也写进 page 0。
+   FP8、`page_size=64` 时 MATE 走 LSU paged-KV，`tile_n=128`；2065-token
+   suffix 的最后一个 tile 覆盖 2048..2175，page-table 只有 33 项，越界
+   robust load 返回 0，V load 仍读取 physical page 0。mask 不能消除
+   `0 × NaN`。BF16 走 TME、tile 为 64，非投机 FP8 又不会执行 target verify
+   的 padding 写入，所以两种对照都不触发。
+
+修复在 `hardware_backend/musa/attention/flashattention_backend.py`：
+
+- 用 `_original_num_tokens` 识别真实行，K/V 写入和 attention 调用都只保留
+  真实 token，避免 dummy K/V 写 page 0；
+- attention 输出按原 padded 形状补零，避免未初始化 padding 进入后续层；
+- cross-attention 的 encoder KV 写入仍使用 encoder 自身长度。
+
+已验证的负实验：`cu_seqlens_k_new=None`（metadata 与 runtime 同时置空）无效；
+强制 `num_splits=1` 仍失败且输出更差；全全局 attention 改变了模型语义，不能作
+正确性对照；清 KV page tail 没有覆盖 page 0。
+
+修复后（commit `00294e122a`）2065-token prompt 顺序请求 6 次全部输出
+`[251346, 251334]`。并发矩阵（每格 64-token decode，round 0 为 flush 后冷轮，
+round 1/2 为热轮，吞吐单位为聚合 token/s）如下；每个 batch 内请求输出一致，
+接受长度稳定，未再出现 token 0 或 `[0,108]`：
+
+| prompt | 并发 | round 0 | round 1 | round 2 | 每请求接受长度 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| real48，2065 tokens | 2 | 3.37 | 4.09 | 22.38 | 8.0 |
+| real48，2065 tokens | 4 | 44.56 | 44.80 | 44.75 | 8.0 |
+| count，38 tokens | 2 | 25.00 | 18.97 | 29.96 | 9.14 |
+| count，38 tokens | 4 | 47.12 | 47.29 | 46.55 | 9.14 |
+| repeat，81 tokens | 2 | 26.78 | 26.60 | 27.73 | 8.0 |
+| repeat，81 tokens | 4 | 43.04 | 44.31 | 44.67 | 8.0 |
+
+其中 real48 并发 2 的 round 1 含首次热身/JIT 抖动，round 2 为稳态热轮；
+冷/热必须分列，不能把冷启动或单轮抖动当成稳态性能。
+
+同 DP 4 并发（`routed_dp_rank=0`）两轮 64-token 输出完全一致，接受长度均为
+8.0；1/2/4 并发容量切换两轮共 12 批全部完成。
+
+与同样使用 FP8 KV、`SGLANG_ERGO_DEEPEP_PREFILL_MAX_TOKENS=128` 的非投机
+对照相比，short、real-2065、count、repeat、code 五组 64 token 完全一致，
+公共前缀 top-1 一致率均为 100%；random-1024 的公共前缀为 4，top-1 一致率
+也是 100%。这说明修复没有改变真实 token 的 target logits。
+
+**800K 验收**：799,936-token prompt + 64-token decode（合计 800,000），墙钟
+**1817.32 s**，接受率 **100%**、接受长度 **9.14**，7 次 verify 后 64 个 token
+全部生成完成。结果见 `dspark32_long800k_fixed.json`。长 prefill 约 30.3 分钟，
+该数据只用于链路与容量验收，不能当稳态吞吐。
