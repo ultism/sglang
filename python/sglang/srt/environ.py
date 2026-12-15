@@ -418,6 +418,9 @@ class Envs:
     SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION = EnvBool(True)
     SGLANG_EXPOSE_OWN_ENV_VARS = EnvBool(False)
     SGLANG_DIAG_BYPASS_HEALTH_GENERATE = EnvBool(False)
+    # Bound /server_info's wait for scheduler internal state so a long prefill
+    # cannot make health probes time out. 0 keeps the historical blocking wait.
+    SGLANG_SERVER_INFO_INTERNAL_STATE_TIMEOUT = EnvFloat(0.0)
 
     # ===================================================================
     # Logging

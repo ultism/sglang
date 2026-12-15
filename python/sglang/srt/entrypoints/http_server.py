@@ -266,6 +266,9 @@ class _GlobalState:
 
 
 _global_state: Optional[_GlobalState] = None
+# Last successful scheduler snapshot, used when a busy scheduler cannot answer
+# /server_info within SGLANG_SERVER_INFO_INTERNAL_STATE_TIMEOUT.
+_last_internal_states: List[Dict[Any, Any]] = []
 
 
 def set_global_state(global_state: _GlobalState):
@@ -923,10 +926,24 @@ async def server_info(request: Request):
     an operator-set weight version -- are reported by `/model_info`, and the
     HiCache mirror by `GET /hicache/storage-backend`.
     """
-    # Returns internal states per DP.
-    internal_states: List[
-        Dict[Any, Any]
-    ] = await _global_state.tokenizer_manager.get_internal_state()
+    # Returns internal states per DP. A scheduler in a long prefill may not answer
+    # control RPCs promptly; bound the wait so control-plane health probes keep
+    # seeing the (non-blocking) server configuration fields below.
+    global _last_internal_states
+    timeout_s = envs.SGLANG_SERVER_INFO_INTERNAL_STATE_TIMEOUT.get()
+    try:
+        if timeout_s > 0:
+            internal_states = await asyncio.wait_for(
+                _global_state.tokenizer_manager.get_internal_state(),
+                timeout=timeout_s,
+            )
+        else:
+            internal_states = (
+                await _global_state.tokenizer_manager.get_internal_state()
+            )
+        _last_internal_states = internal_states
+    except asyncio.TimeoutError:
+        internal_states = _last_internal_states
 
     server_args = _global_state.tokenizer_manager.server_args
 

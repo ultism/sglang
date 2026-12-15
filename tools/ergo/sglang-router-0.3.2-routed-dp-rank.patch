@@ -1,0 +1,26 @@
+sglang-router 0.3.2 sends DP-aware requests with a `data_parallel_rank` body
+field, but the Python SGLang server reads `routed_dp_rank`. Without this patch
+an external DP rank is silently ignored (the request is routed by the DP
+controller's fallback policy instead of the selected attention-DP rank).
+
+Apply in the sgl-model-gateway source tree, then build the Python wheel with
+maturin (the gateway version stays 0.3.2 so GPUStack's dependency check accepts
+it):
+
+    patch -p1 < sglang-router-0.3.2-routed-dp-rank.patch
+    cd bindings/python && maturin build --release
+
+The same source tree must also include the attn_dp_size discovery change that
+registers dp_size * attn_dp_size workers.
+
+--- a/src/routers/http/router.rs
++++ b/src/routers/http/router.rs
+@@ -497,7 +497,7 @@
+         let api_key = worker.api_key().clone();
+ 
+         // Static key string to avoid per-request allocations
+-        const DP_RANK_KEY: &str = "data_parallel_rank";
++        const DP_RANK_KEY: &str = "routed_dp_rank";
+ 
+         let mut request_builder = if self.dp_aware {
+             let (worker_url_prefix, dp_rank) = match Self::extract_dp_rank(worker_url) {
