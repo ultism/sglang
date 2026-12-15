@@ -1131,7 +1131,7 @@ batch 落回 all-reduce EP。
 `SGLANG_ERGO_DECODE_SHARED_SP=1`、纯 SP shared expert、
 `SGLANG_ERGO_W4A8_PACKED_COMPACT=0`（非 compact 对照）以及
 `SGLANG_ERGO_DEEPEP_PREFILL_MAX_TOKENS=1`。DSpark、800K 与冷/热性能矩阵
-已补，GPUStack 32 卡纳管待补。
+已补；GPUStack 32 卡纳管见下节。
 
 ### 四机 DSpark 与 logits 对拍（2026-12-15）
 
@@ -1233,3 +1233,126 @@ round 1/2 为热轮，吞吐单位为聚合 token/s）如下；每个 batch 内�
 **1817.32 s**，接受率 **100%**、接受长度 **9.14**，7 次 verify 后 64 个 token
 全部生成完成。结果见 `dspark32_long800k_fixed.json`。长 prefill 约 30.3 分钟，
 该数据只用于链路与容量验收，不能当稳态吞吐。
+
+### GPUStack 四机 32 卡纳管（2026-12-15）
+
+GPUStack 托管形态为模型 `ergo-musa`（ID 143）、32 个 GPU、TP32 / EP32 /
+Attn-DP4、288 槽 EPLB、replicas 1；引擎与 SMG 由 GPUStack 管理，主实例可落在
+136/137/138/139 中任意节点，四机上的 engine/subordinate 由 GPUStack 编排。
+最终 runner 条目使用 `service_version=0.5.23`、
+`backend_version=4.3`（`original_backend_version=4.3.2`）、
+`dependencies={"sglang-router":"0.3.2"}`，条目见
+`tools/ergo/gpustack-musa-runner-entry.json`，镜像为
+`172.31.0.140:8080/library/sglang-musa:ergo-00294e122a-smg6-musa52-py312-torch2.13`
+（digest `sha256:8afe726edd00289dc807c5e144400d4b0c55599244d31b879e86e293f756fe04`）。
+该镜像在基底上包含 `eae0f850bf`、`6be34f6961`、`a0b68c6ace` 三个修复提交。
+
+纳管需要同时修掉三个控制面/数据面问题：
+
+1. **SMG 的 DP worker 发现。** PyPI `sglang-router==0.3.2` 只按 `dp_size`
+   注册 worker；本服务的 `/server_info` 是 `dp_size=1, attn_dp_size=4`，
+   因而只注册 1 个 worker，GPUStack 期望 4 个。改用本地
+   `sgl-model-gateway` 源码构建版本仍为 0.3.2 的 wheel，使用
+   `dp_size * attn_dp_size` 注册 4 个 worker，并保留 GPUStack 所需版本元数据。
+2. **SMG 的 DP rank 字段。** 旧 router 写入请求体的字段是
+   `data_parallel_rank`，Python SGLang 实际读取 `routed_dp_rank`。字段不匹配时
+   请求会落回 DP controller 默认路由，SMG 的 `@rank` 选择没有生效。补丁在
+   `tools/ergo/sglang-router-0.3.2-routed-dp-rank.patch`；wheel 为
+   `sglang_router-0.3.2-cp38-abi3-manylinux_2_34_x86_64.whl`，SHA-256
+   `47633de83ae8b815d3976a08db4a8ba9f0cfc4e4b3b5e9831092ecaddad3f4bd`。
+3. **控制面健康探测与按 rank JIT。** GPUStack 引擎健康检查会连续请求
+   `/health` 和 `/server_info`，运行时指标还会以 2 秒超时读取
+   `/get_server_info`。`/server_info` 原本等待 scheduler 内部状态 RPC；长
+   prefill 或 DSpark verify 时该 RPC 可能不返回，导致实例被误判失败。
+   `SGLANG_SERVER_INFO_INTERNAL_STATE_TIMEOUT=0.5` 后，超时改用上一份成功
+   快照，配置字段仍可读。另一个问题是首次真实请求落在某个 DP rank 时，
+   该 rank 的 MATE/MUSA kernel 会现场 JIT，其他 rank 已在 DeepEP collective
+   中等待；冷启动散布请求曾触发 300 秒 watchdog 的 kernel launch timeout。
+   因此增加：
+   - `SGLANG_WARMUP_ALL_DP_RANKS=1`：启动时向 4 个 attention-DP rank
+     并发发送 routed warmup；
+   - `SGLANG_WARMUP_DP_PROMPT_TOKENS=2065`：覆盖 2048 chunk 与 17-token
+     suffix prefill 的 JIT 形态；
+   - `SGLANG_WARMUP_TIMEOUT=1800`、`--watchdog-timeout 900`：给首次编译留
+     出明确边界，避免把正常编译误判成死锁。
+
+验证结果：
+
+- 模型 `running`、`ready_replicas=1`；SMG `readiness` 为
+  `healthy_workers=4,total_workers=4`，worker URL 为 `@0..@3`。
+- GPUStack `/v1/chat/completions` 返回 200，模型名 `ergo-musa`。
+- SMG `/generate` 顺序 3 次同 prompt、64-token decode 输出完全一致，接受长度
+  均为 8.0；预热后的首请求 8.97 s，后两次 4.54/4.59 s。
+- 直连引擎按 `routed_dp_rank=0..3` 各发一次同 prompt，4 个 rank 输出完全一致，
+  接受长度均为 8.0，墙钟 4.53–8.94 s。SMG 4 并发散布到 4 个 DP rank 的请求
+  全部完成；该散布用例故意改了首 token，输出和接受长度不同是预期现象，
+  不用于数值一致性判定。
+- 负实验：只做短 prompt 的 per-DP warmup 仍不能覆盖真实 prefill JIT；
+  2065-token per-DP warmup 前，首个真实请求在单个 rank 上耗时约 139 s，
+  4 并发散布约 256–520 s，并曾触发 MUSA kernel watchdog。预热后不需要
+  手工逐 rank 预热，普通请求可直接由 GPUStack 入口进入。
+
+长上下文与冷/热性能沿用本文件前述手工 32 卡基线；GPUStack 入口下的
+799,936-token 验收见下节。
+
+### Prefill 瓶颈拆解与生产暂停（2026-12-16）
+
+用户明确要求：未调好前不使用生产 GPUStack 部署，先调优。模型 `ergo-musa`
+（ID 143）已缩到 **replicas 0**，模型配置、runner 条目和镜像保留；当前只使用
+手工开发容器，不通过生产 GPUStack 入口。800K 长测已中止，后续先按 2K/8K/80K
+口径分析，不继续加码长上下文。
+
+使用 MUPTI + `SGLANG_ERGO_BLOCK_PROFILE=1` 对单个 2048-token prefill chunk
+做 kernel 级拆解（DP4，热内核、冷缓存，`max_new_tokens=1`）。GPU 侧总时间
+4.267 s，主要成分如下：
+
+| 区域 | 时间 | 占 prefill | 说明 |
+| --- | ---: | ---: | --- |
+| `ergo_deepep_dispatch_combine` | 3.732 s | 87.5% | 包含 dispatch、本地专家、combine |
+| ├ DeepEP combine kernel | 1.643 s | 38.5% | 126 次，约 13 ms/次 |
+| ├ W4A8 grouped GEMM | 1.107 s | 26.0% | 252 次 |
+| ├ MXFP8 quant | 0.408 s | 9.6% | 126 次 |
+| ├ ReLU² + MXFP8 | 0.204 s | 4.8% | 126 次 |
+| └ DeepEP dispatch kernel | 0.117 s | 2.7% | 126 次 |
+| `ergo_router`（GPU） | 0.327 s | 7.7% | 其中 IPM 0.158 s |
+| `ergo_attention`（GPU） | 0.104 s | 2.4% | 不是瓶颈 |
+
+32 个 EP rank 的 combine 都在 1.49–1.80 s，没有明显单 rank 掉队；W4A8
+在 0.78–1.18 s 间波动。结论是 prefill 主要耗在 **跨四机 EP32 的 DeepEP
+combine 与本地 W4A8/量化**，不是 attention、CPU 调度或 LP 求解。
+
+已做 A/B：
+
+| 配置 | 2K TTFT | 8K TTFT | 结论 |
+| --- | ---: | ---: | --- |
+| DP4 基线（cap 128、单 HCA、mem 0.90） | 4.18–4.23 s | 17.16–17.19 s | 对照 |
+| DP2 / TP16 / EP16 单请求 | 4.92 s | 19.12–19.31 s | 更慢；不采用 |
+| DP2 双 DP 并发 | 8.11 s/2 请求 | 34.65 s/2 请求 | 聚合吞吐与 DP4 同量级，不改善单请求 |
+| DP4 cap 256、mem 0.85 | 4.03–4.08 s | 16.43–16.48 s | 有效，KV 823,744 tokens |
+| DP4 per-rank HCA | 3.99–4.05 s | 16.19–16.26 s | 有效 |
+| **DP4 cap 256 + per-rank HCA、mem 0.85** | **3.83–3.89 s** | **15.61–15.69 s** | 当前最佳，约 8–9% 提升 |
+| DP4 compact、mem 0.80 | 3.90 s | 15.83 s | 仅小幅收益，KV 降到 602,496，不采用 |
+| DP4 uniform tasks | 约 100 s | — | 负优化，已回退 |
+| `_topk_all_rows` 标量缓存 | 无变化 | 无变化 | 该处只是 GPU 同步点，不是根因 |
+
+cap 256 需要同时把 DeepEP low-latency buffer 按 cap 预分配，否则
+`clean_low_latency_buffer` 会越界；cap 512/8192 在 80 GB 卡上会 OOM 或
+无法容纳 800K KV。当前最佳配置的 KV 容量为 823,744 tokens，仍覆盖
+800K，但余量很小。per-rank HCA 使用本地 rank 到
+`mlx5_3/2/1/0/5/4/9/8:1` 的映射，避免所有 rank 挤在单个 400G 端口。
+
+另一个首请求问题是形状相关 JIT：只 warmup 2065 后，首次 2048 约 120 s、
+首次 8192 约 115–122 s，热后分别约 4 s/16 s。已把 per-DP warmup 扩展为
+`SGLANG_WARMUP_DP_PROMPT_TOKENS_LIST="2048,2065,8192"`，启动时逐长度、
+逐 DP rank 预热；80K 是否需要额外长度待后续按 80K 口径验证。
+
+当前调优代码提交为 `70d4713496`，对应镜像
+`172.31.0.140:8080/library/sglang-musa:ergo-70d4713496-musa52-py312-torch2.13`
+（digest `sha256:1fdb9a15d222acb2a8d4d38e5c0b2f8899fcd57b4da27441912e1b2227aaa753`）。
+
+最终手工镜像按 `2048,2065,8192` 逐长度、逐 DP rank 预热后，首个请求不再
+支付百秒级 JIT：2048 为 3.89 s、2065 为 4.33 s、8192 为 15.59 s。
+同 DP 4 并发 2065-token prompt、64-token decode 两轮输出完全一致，接受长度
+均为 8.0；round 0 为 24.43 s（batch-4 首次编译），round 1 为 8.38 s。
+GPUStack 模型配置已同步为调优参数并保持 replicas 0；在用户确认前，
+不恢复生产副本。
