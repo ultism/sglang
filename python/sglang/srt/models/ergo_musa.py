@@ -1335,7 +1335,7 @@ class ErgoMoE(nn.Module):
             backend == "deepep"
             and self.experts.ep_size > 1
             and effective_mode is not None
-            and effective_mode.is_extend()
+            and not effective_mode.is_decode()
             and not use_verify_decode
         )
         use_deepep_decode = (

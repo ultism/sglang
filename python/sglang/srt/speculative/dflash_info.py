@@ -121,6 +121,11 @@ class DFlashVerifyInput(SpecInput):
             iteration_ids=self.iteration_ids,
             write_cols=self.iteration_cols,
         )
+        # The scheduler's DP-wide mode describes the draft/scheduler batch
+        # (usually DECODE), not this target verify forward.  MoE A2A must see
+        # TARGET_VERIFY on every EP rank, including idle DP participants, or
+        # the target verify would fall back to a DP-mixing all-reduce.
+        verify_forward_batch.moe_global_forward_mode = ForwardMode.TARGET_VERIFY
 
         can_run_cuda_graph = bool(
             target_worker.model_runner.decode_cuda_graph_runner
