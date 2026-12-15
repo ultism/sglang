@@ -1161,6 +1161,12 @@ target FP8 KV、draft BF16 KV、`--context-length 800000`、
 | repeat | **64，完全一致** | 0.0017 / 0.0470 | 85.3% | 100% |
 | code | 16 | 0.0238 / 0.2094 | 95.0% | 100% |
 
+**720K 冷请求**（重复真实文本，cache flush 后执行，64-token decode）：
+墙钟 **1787.99 s**，接受率 93.75%、接受长度 **8.0**，64 token 全部
+生成完成。该结果证明 32 卡 DP4 的 800K 上下文、FP8 target KV 和
+DSpark verify 链路可用；长 prefill 仍约 29.8 分钟，性能优化需单独
+归因。
+
 复现文件在远端 `/tmp/opencode/dspark32_capture.json`、
-`baseline32_capture.json`、`dspark32_compare.json`。720K 冷请求
-长上下文验收进行中。
+`baseline32_capture.json`、`dspark32_compare.json`、
+`dspark32_long720k.json`。
