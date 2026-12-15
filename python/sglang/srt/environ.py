@@ -390,6 +390,9 @@ class Envs:
     # Warm each attention-DP rank with its own request instead of one batched
     # request, so per-rank JIT kernels are compiled before traffic arrives.
     SGLANG_WARMUP_ALL_DP_RANKS = EnvBool(False)
+    # Prompt length for that per-rank warmup. 0 keeps the short default; set a
+    # representative length so prefill kernels are compiled before traffic.
+    SGLANG_WARMUP_DP_PROMPT_TOKENS = EnvInt(0)
     # Largest M the startup bf16 GEMM warmup covers (the prefill chunk; about
     # 13 s of startup on K3.1); 0 disables it. Unset defaults to 16384 for
     # Kimi-K3.1 on non-ROCm CUDA devices and 0 elsewhere.

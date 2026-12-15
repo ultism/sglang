@@ -2598,6 +2598,7 @@ async def _send_disaggregation_warmup_requests(
     ssl_verify: Union[bool, str],
     timeout: int,
     vlm_warmup: Optional[Dict[str, Any]] = None,
+    input_ids: Optional[List[int]] = None,
 ) -> List[int]:
     ssl_context = (
         ssl_verify
@@ -2614,7 +2615,7 @@ async def _send_disaggregation_warmup_requests(
             },
             "bootstrap_host": FAKE_BOOTSTRAP_HOST,
             "bootstrap_room": dp_rank,
-            "input_ids": [10, 11, 12, 13],
+            "input_ids": input_ids if input_ids is not None else [10, 11, 12, 13],
             "routed_dp_rank": dp_rank,
         }
         if vlm_warmup is not None:
@@ -2753,6 +2754,13 @@ def _execute_server_warmup(server_args: ServerArgs):
     try:
         if get_disagg().disaggregation_mode == "null":
             if envs.SGLANG_WARMUP_ALL_DP_RANKS.get() and get_parallel().num_dp_ranks > 1:
+                warmup_tokens = envs.SGLANG_WARMUP_DP_PROMPT_TOKENS.get()
+                warmup_ids = None
+                if warmup_tokens > 0:
+                    seed = [10, 11, 12, 13]
+                    warmup_ids = (seed * ((warmup_tokens + len(seed) - 1) // len(seed)))[
+                        :warmup_tokens
+                    ]
                 status_codes = asyncio.run(
                     _send_disaggregation_warmup_requests(
                         url=url,
@@ -2760,6 +2768,7 @@ def _execute_server_warmup(server_args: ServerArgs):
                         ssl_verify=ssl_verify,
                         timeout=warmup_timeout if warmup_timeout > 0 else 1800,
                         vlm_warmup=vlm_warmup,
+                        input_ids=warmup_ids,
                     )
                 )
                 failed_status_codes = [code for code in status_codes if code != 200]
