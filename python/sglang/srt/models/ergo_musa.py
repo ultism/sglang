@@ -1395,6 +1395,21 @@ class ErgoMoE(nn.Module):
                 else:
                     max_tokens_per_rank = hidden_states.shape[0]
                 prefill_step = _prefill_max_tokens()
+                step_cap = int(
+                    os.environ.get("SGLANG_ERGO_DEEPEP_PREFILL_STEP_CAP", "0")
+                )
+                if step_cap > 0:
+                    # One dispatch/combine per layer is enough when the
+                    # token-sharded prefill window fits the cap; the fixed
+                    # 128-token default otherwise issues several collectives
+                    # per layer and pads short tails.
+                    prefill_step = max(
+                        1,
+                        min(
+                            int(max_tokens_per_rank or hidden_states.shape[0]),
+                            step_cap,
+                        ),
+                    )
                 if (
                     effective_mode is not None
                     and effective_mode.is_target_verify()

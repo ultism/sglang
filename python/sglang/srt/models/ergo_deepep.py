@@ -51,6 +51,29 @@ def _set_default_env() -> None:
     os.environ.setdefault("NVSHMEM_MTML_PATH", "/opt/host-driver")
     os.environ.setdefault("NVSHMEM_PREFIX", "/usr/local/mtshmem")
 
+    if os.environ.get("SGLANG_ERGO_PER_RANK_HCA", "0") == "1":
+        # One HCA per local rank spreads DeepEP RDMA over all eight rails.
+        # A single global NVSHMEM_HCA_LIST pins every rank to one 400G port.
+        hca_by_local_rank = (
+            "mlx5_3:1",
+            "mlx5_2:1",
+            "mlx5_1:1",
+            "mlx5_0:1",
+            "mlx5_5:1",
+            "mlx5_4:1",
+            "mlx5_9:1",
+            "mlx5_8:1",
+        )
+        try:
+            from sglang.srt.runtime_context import get_parallel
+
+            local_rank = int(get_parallel().tp_rank) % len(hca_by_local_rank)
+        except Exception:
+            local_rank = int(os.environ.get("LOCAL_RANK", "0")) % len(
+                hca_by_local_rank
+            )
+        os.environ["NVSHMEM_HCA_LIST"] = hca_by_local_rank[local_rank]
+
 
 def _decode_low_latency_enabled() -> bool:
     return os.environ.get("SGLANG_ERGO_DEEPEP_DECODE", "0") == "1"
@@ -199,6 +222,12 @@ def prebuild_normal_buffer(
     num_experts: int | None = None,
     max_tokens: int = 8,
 ) -> None:
+    # The low-latency buffer is allocated once, so size it for the largest
+    # prefill dispatch step we may use later; clean_low_latency_buffer cannot
+    # grow an existing allocation.
+    step_cap = int(os.environ.get("SGLANG_ERGO_DEEPEP_PREFILL_STEP_CAP", "0"))
+    if step_cap > 0:
+        max_tokens = max(int(max_tokens), step_cap)
     get_normal_buffer(hidden_size, num_experts=num_experts, max_tokens=max_tokens)
 
 

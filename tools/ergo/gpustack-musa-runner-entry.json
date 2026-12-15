@@ -1,0 +1,14 @@
+{
+  "backend": "musa",
+  "backend_version": "4.3",
+  "original_backend_version": "4.3.2",
+  "backend_variant": "",
+  "service": "sglang",
+  "service_version": "0.5.23",
+  "platform": "linux/amd64",
+  "docker_image": "172.31.0.140:8080/library/sglang-musa:ergo-00294e122a-smg6-musa52-py312-torch2.13",
+  "deprecated": false,
+  "dependencies": {
+    "sglang-router": "0.3.2"
+  }
+}

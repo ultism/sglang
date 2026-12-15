@@ -2754,38 +2754,62 @@ def _execute_server_warmup(server_args: ServerArgs):
     try:
         if get_disagg().disaggregation_mode == "null":
             if envs.SGLANG_WARMUP_ALL_DP_RANKS.get() and get_parallel().num_dp_ranks > 1:
-                warmup_tokens = envs.SGLANG_WARMUP_DP_PROMPT_TOKENS.get()
-                warmup_ids = None
-                if warmup_tokens > 0:
-                    seed = [10, 11, 12, 13]
-                    warmup_ids = (seed * ((warmup_tokens + len(seed) - 1) // len(seed)))[
-                        :warmup_tokens
+                warmup_lengths = []
+                raw_lengths = envs.SGLANG_WARMUP_DP_PROMPT_TOKENS_LIST.get()
+                if raw_lengths.strip():
+                    warmup_lengths = [
+                        int(item.strip())
+                        for item in raw_lengths.split(",")
+                        if item.strip()
                     ]
-                status_codes = asyncio.run(
-                    _send_disaggregation_warmup_requests(
-                        url=url,
-                        headers=headers,
-                        ssl_verify=ssl_verify,
-                        timeout=warmup_timeout if warmup_timeout > 0 else 1800,
-                        vlm_warmup=vlm_warmup,
-                        input_ids=warmup_ids,
+                else:
+                    warmup_tokens = envs.SGLANG_WARMUP_DP_PROMPT_TOKENS.get()
+                    if warmup_tokens > 0:
+                        warmup_lengths = [warmup_tokens]
+                if not warmup_lengths:
+                    warmup_lengths = [0]
+                warmup_ok = True
+                for warmup_tokens in warmup_lengths:
+                    warmup_ids = None
+                    if warmup_tokens > 0:
+                        seed = [10, 11, 12, 13]
+                        warmup_ids = (
+                            seed
+                            * ((warmup_tokens + len(seed) - 1) // len(seed))
+                        )[:warmup_tokens]
+                    status_codes = asyncio.run(
+                        _send_disaggregation_warmup_requests(
+                            url=url,
+                            headers=headers,
+                            ssl_verify=ssl_verify,
+                            timeout=warmup_timeout if warmup_timeout > 0 else 1800,
+                            vlm_warmup=vlm_warmup,
+                            input_ids=warmup_ids,
+                        )
                     )
-                )
-                failed_status_codes = [code for code in status_codes if code != 200]
-                if failed_status_codes:
-                    logger.error(
-                        "DP-rank warmup failed, status codes: %s",
-                        failed_status_codes,
+                    failed_status_codes = [
+                        code for code in status_codes if code != 200
+                    ]
+                    if failed_status_codes:
+                        logger.error(
+                            "DP-rank warmup failed for %s tokens, status codes: %s",
+                            warmup_tokens,
+                            failed_status_codes,
+                        )
+                        warmup_ok = False
+                        break
+                    logger.info(
+                        "Warmup requests completed for all %s DP ranks "
+                        "(prompt_tokens=%s)",
+                        get_parallel().num_dp_ranks,
+                        warmup_tokens,
                     )
+                if warmup_ok:
+                    _mark_server_up(server_args)
+                else:
                     _global_state.tokenizer_manager.server_status = (
                         ServerStatus.UnHealthy
                     )
-                else:
-                    logger.info(
-                        "Warmup requests completed for all %s DP ranks",
-                        get_parallel().num_dp_ranks,
-                    )
-                    _mark_server_up(server_args)
             else:
                 res = requests.post(
                     url + request_name,
