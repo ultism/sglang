@@ -1331,6 +1331,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             dp_real_rows_gpu=self.dp_real_rows,
             attn_tp_sequence_sharded=attn_tp_sharded,
             global_forward_mode=self.capture_forward_mode,
+            moe_global_forward_mode=self.capture_forward_mode,
             lora_ids=lora_ids,
             rids_int=rids_int,
             bootstrap_room_ids_int=bootstrap_room_ids_int,

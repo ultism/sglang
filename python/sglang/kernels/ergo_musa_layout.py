@@ -178,16 +178,6 @@ def _w4a8_expert_forward_chunk(
     # Keep the large DeepEP receive buffer in BF16. Only the bounded
     # per-chunk workspace needs FP32.
     max_padded = tokens * topk + num_local_experts * (TILE_M - 1)
-    if os.environ.get("SGLANG_ERGO_DEBUG_W4A8_SHAPES") == "1":
-        print(
-            "ERGO_W4A8_SHAPE",
-            f"tokens={tokens} topk={topk} local_experts={num_local_experts} "
-            f"max_padded={max_padded} hidden={hidden} "
-            f"hidden_states={tuple(hidden_states.shape)} "
-            f"topk_ids={tuple(topk_ids.shape)}",
-            flush=True,
-        )
-
     use_pair_m = (
         (
             force_pair_m is True

@@ -12,7 +12,6 @@ from __future__ import annotations
 import logging
 import os
 import threading
-import time
 from typing import Callable
 
 import torch
@@ -21,7 +20,6 @@ logger = logging.getLogger(__name__)
 
 _BUFFER = None
 _BUFFER_LOCK = threading.Lock()
-_CALL_COUNT = 0
 _LL_CAPACITY = None
 
 
@@ -58,10 +56,6 @@ def _decode_low_latency_enabled() -> bool:
     return os.environ.get("SGLANG_ERGO_DEEPEP_DECODE", "0") == "1"
 
 
-def _decode_max_tokens() -> int:
-    return int(os.environ.get("SGLANG_ERGO_DEEPEP_DECODE_MAX_TOKENS", "8"))
-
-
 def _prefill_max_tokens() -> int:
     return int(os.environ.get("SGLANG_ERGO_DEEPEP_PREFILL_MAX_TOKENS", "128"))
 
@@ -69,7 +63,7 @@ def _prefill_max_tokens() -> int:
 def verify_low_latency_capacity(total_tokens: int, world: int) -> int:
     """Return the low-latency dispatch capacity for one verify batch.
 
-    The default follows the actual per-rank token shard.  The old fixed
+    The default follows the actual per-rank token shard. The old fixed
     capacity-4 floor remains available for A/B diagnosis; single-token decode
     keeps its historical capacity of one in either mode.
     """
@@ -90,9 +84,9 @@ def ensure_low_latency_capacity(
     """Switch the shared low-latency buffer to ``capacity`` if needed.
 
     MUSA DeepEP hangs when a low-latency buffer is switched down to a smaller
-    dispatch capacity between calls.  The clean must run outside graph
+    dispatch capacity between calls. The clean must run outside graph
     capture/replay; graph runners call this from their pre-replay load path,
-    while eager forwards call it lazily.  During capture the capacity has
+    while eager forwards call it lazily. During capture the capacity has
     already been prepared by the runner's load path.
     """
     global _LL_CAPACITY
@@ -100,7 +94,6 @@ def ensure_low_latency_capacity(
     if _LL_CAPACITY == capacity:
         return
     if torch.get_device_module().is_current_stream_capturing():
-        # The graph runner prepares capacity before entering capture.
         return
     buffer = get_normal_buffer(
         hidden_size,
@@ -123,7 +116,6 @@ def get_normal_buffer(
     Low-latency mode uses one shared buffer for token-sharded prefill and
     decode; normal mode keeps the legacy normal-dispatch buffer.
     """
-
     global _BUFFER
     if _BUFFER is not None:
         return _BUFFER
@@ -143,8 +135,8 @@ def get_normal_buffer(
 
         if use_low_latency:
             # Low-latency dispatch is RDMA-only; the NVL IPC allocation is
-            # unused.  Size the shared buffer for the larger prefill chunk
-            # so decode (normally 8 tokens) can reuse it as well.
+            # unused. Size the shared buffer for the larger prefill chunk so
+            # decode can reuse it as well.
             buffer_tokens = max(int(max_tokens), _prefill_max_tokens())
             num_nvl_bytes = 0
             num_rdma_bytes = max(
@@ -171,9 +163,6 @@ def get_normal_buffer(
                     num_rdma_bytes,
                     int(config.get_rdma_buffer_size_hint(hidden_bytes, world)),
                 )
-            # The normal path uses num_sms QPs per rank. Keep a little headroom
-            # over the hint so the same buffer also covers the largest prefill
-            # chunk used by the server.
             num_nvl_bytes = max(num_nvl_bytes, 512 << 20)
             num_rdma_bytes = max(num_rdma_bytes, 512 << 20)
             num_qps_per_rank = 20
@@ -193,10 +182,9 @@ def get_normal_buffer(
             num_rdma_bytes=num_rdma_bytes,
             low_latency_mode=use_low_latency,
             num_qps_per_rank=num_qps_per_rank,
-            # S5000 nodes have full MTLink connectivity.  Let low-latency
+            # S5000 nodes have full MTLink connectivity. Let low-latency
             # dispatch use NVLink/P2P for intra-node peers and RDMA only for
-            # inter-node peers; forcing every rank through RDMA adds ~0.55 ms
-            # per MoE layer on the 16-rank decode path.
+            # inter-node peers.
             allow_nvlink_for_low_latency_mode=use_low_latency,
             use_ace=False,
         )
@@ -224,20 +212,6 @@ def deepep_normal_forward(
     tokens_are_sharded: bool = False,
 ) -> torch.Tensor:
     """Dispatch, evaluate local experts, and combine for one MoE layer."""
-
-    global _CALL_COUNT
-    _CALL_COUNT += 1
-    call_id = _CALL_COUNT
-    debug = os.environ.get("SGLANG_ERGO_DEBUG_DEEPEP") == "1"
-    if debug:
-        print(
-            "ERGO_DEEPEP_BEGIN",
-            f"rank={int(os.environ.get('RANK', -1))} call={call_id} "
-            f"tokens={hidden_states.shape[0]} topk={topk_ids.shape[1]} "
-            f"t={time.time():.3f}",
-            flush=True,
-        )
-
     from deep_ep import Buffer
 
     from sglang.srt.runtime_context import get_parallel
@@ -290,9 +264,6 @@ def deepep_normal_forward(
 
     topk_ids64 = dispatch_ids.to(torch.int64)
     topk_weights32 = dispatch_weights.to(torch.float32)
-    # Join the communication stream to the current (possibly capturing)
-    # stream before any async DeepEP work.  Without this, graph capture sees
-    # unjoined work on DeepEP's private communication stream.
     previous_event = Buffer.capture()
     (
         num_tokens_per_rank,
@@ -307,15 +278,6 @@ def deepep_normal_forward(
         async_finish=True,
         allocate_on_comm_stream=True,
     )
-    if debug:
-        print(
-            "ERGO_DEEPEP_LAYOUT",
-            f"rank={int(os.environ.get('RANK', -1))} call={call_id} "
-            f"per_rank={num_tokens_per_rank.cpu().tolist()} "
-            f"per_rdma={num_tokens_per_rdma_rank.cpu().tolist()} "
-            f"t={time.time():.3f}",
-            flush=True,
-        )
 
     recv_x, recv_ids, recv_weights, _, handle, dispatch_event = buffer.dispatch(
         dispatch_hidden.to(torch.bfloat16),
@@ -334,44 +296,6 @@ def deepep_normal_forward(
     # completion event must be waited on that stream before W4A8 consumes the
     # received buffers.
     dispatch_event.current_stream_wait()
-    if debug:
-        print(
-            "ERGO_DEEPEP_DISPATCHED",
-            f"rank={int(os.environ.get('RANK', -1))} call={call_id} "
-            f"recv={tuple(recv_x.shape)} t={time.time():.3f}",
-            flush=True,
-        )
-    if os.environ.get("SGLANG_ERGO_DEBUG_DEEPEP") == "1":
-        print(
-            "ERGO_DEEPEP_SHAPE",
-            f"rank={parallel.moe_ep_rank} hidden_states={tuple(hidden_states.shape)} "
-            f"topk_ids={tuple(topk_ids.shape)} recv_x={tuple(recv_x.shape)} "
-            f"recv_ids={tuple(recv_ids.shape)} recv_weights={tuple(recv_weights.shape)} "
-            f"recv_device={recv_x.device} current={torch.musa.current_device()}",
-            flush=True,
-        )
-    dump_dir = os.environ.get("SGLANG_ERGO_DUMP_MOE_DIR")
-    if dump_dir:
-        os.makedirs(dump_dir, exist_ok=True)
-        rank = int(parallel.moe_ep_rank)
-        payload = {
-            "layer_id": layer_id,
-            "rank": rank,
-            "topk_ids": topk_ids.detach().cpu(),
-            "topk_weights": topk_weights.detach().cpu(),
-            "num_tokens_per_rank": num_tokens_per_rank.detach().cpu(),
-            "num_tokens_per_expert": num_tokens_per_expert.detach().cpu(),
-            "recv_x": recv_x.detach().cpu(),
-            "recv_ids": recv_ids.detach().cpu(),
-            "recv_weights": recv_weights.detach().cpu(),
-        }
-        hidden_rank = int(os.environ.get("SGLANG_ERGO_DUMP_MOE_HIDDEN_RANK", "0"))
-        if rank == hidden_rank:
-            payload["hidden_states"] = hidden_states.detach().cpu()
-        torch.save(
-            payload,
-            os.path.join(dump_dir, f"layer{layer_id}_rank{rank}.pt"),
-        )
     local_out = local_forward(
         recv_x,
         recv_ids.to(torch.int32),
@@ -394,14 +318,15 @@ def deepep_normal_forward(
     else:
         # Each rank now owns the combined result for its token shard. Restore
         # the replicated TP hidden state with an all-gather.
-        routed = parallel.moe_ep_group.all_gather(combined, dim=0)[:total_tokens]
-    if debug:
-        print(
-            "ERGO_DEEPEP_COMBINED",
-            f"rank={int(os.environ.get('RANK', -1))} call={call_id} "
-            f"t={time.time():.3f}",
-            flush=True,
+        gathered = torch.empty(
+            (world * combined.shape[0],) + combined.shape[1:],
+            dtype=combined.dtype,
+            device=combined.device,
         )
+        torch.distributed.all_gather_into_tensor(
+            gathered, combined.contiguous(), group=parallel.moe_ep_group.device_group
+        )
+        routed = gathered[:total_tokens]
     return routed.float()
 
 
@@ -413,38 +338,47 @@ def deepep_low_latency_forward(
     local_packed_forward,
     max_tokens: int,
     min_capacity: int = 1,
+    token_group=None,
+    real_tokens: int | None = None,
 ) -> torch.Tensor:
     """Dispatch/combine one decode step with DeepEP low-latency kernels.
 
-    Decode tokens are sharded across EP ranks instead of being replicated to
-    every rank.  Each rank sources at most ``ceil(tokens / world)`` tokens,
-    which removes the 16x duplicate expert evaluation of the replicated
-    formulation.  The combined token shards are all-gathered so every TP rank
-    still returns the full batch hidden state.
+    Tokens are sharded across ``token_group`` (the full EP group without DP
+    attention, or the local attention-TP group with it), dispatched to the
+    experts over the EP group, combined back to their source rank, and
+    all-gathered inside ``token_group``. Under DP attention this keeps each
+    replica's tokens local instead of mixing the four DP sequences.
     """
     from sglang.srt.runtime_context import get_parallel
 
     parallel = get_parallel()
     world = int(parallel.moe_ep_size)
-    rank = int(parallel.moe_ep_rank)
+    if token_group is None:
+        token_group = parallel.moe_ep_group
+    token_world = int(token_group.world_size)
+    token_rank = int(token_group.rank_in_group)
     buffer = get_normal_buffer(
         hidden_states.shape[-1],
         num_experts=num_experts,
         max_tokens=max_tokens,
     )
     total_tokens = int(hidden_states.shape[0])
-    if total_tokens == 0:
+    if total_tokens == 0 and (
+        int(min_capacity) <= 0 or token_world == world
+    ):
+        # Without DP every rank sees the same (empty) batch, so there is no
+        # peer waiting on this rank. A DP rank may instead be the only idle
+        # replica and must still join the EP collectives.
         return hidden_states.float()
-    per_rank = max(1, (total_tokens + world - 1) // world)
+    per_rank = max(1, (total_tokens + token_world - 1) // token_world)
     # MUSA DeepEP cannot safely switch a low-latency buffer down to a smaller
-    # dispatch capacity between calls (the next dispatch hangs).  Callers that
-    # change batch sizes pass a fixed floor so all verify graphs share one
-    # capacity; normal decode keeps its historical capacity of 1.
-    capacity = max(per_rank, int(min_capacity))
+    # dispatch capacity between calls (the next dispatch hangs). The caller
+    # supplies a capacity that is uniform across the whole EP group.
+    capacity = max(per_rank, int(min_capacity), 1)
     ensure_low_latency_capacity(
         capacity, hidden_states.shape[-1], num_experts
     )
-    padded_tokens = per_rank * world
+    padded_tokens = capacity * token_world
     if padded_tokens != total_tokens:
         pad = padded_tokens - total_tokens
         hidden_states = torch.cat(
@@ -468,11 +402,27 @@ def deepep_low_latency_forward(
             ],
             dim=0,
         )
-    start = rank * per_rank
-    end = start + per_rank
+    start = token_rank * capacity
+    end = start + capacity
     local_hidden = hidden_states[start:end].to(torch.bfloat16)
     local_ids = topk_ids[start:end].to(torch.int64)
     local_weights = topk_weights[start:end].float()
+    # Rows beyond the real DP-local batch are scheduler padding. They must
+    # not reach DeepEP as an all -1 route set: MUSA combine waits on flags
+    # that such a route never updates. Give each padding row one zero-weight
+    # real route and zero its hidden state so it cannot perturb expert output.
+    if real_tokens is None:
+        real_tokens = total_tokens
+    local_real = max(0, min(capacity, int(real_tokens) - start))
+    if local_real < capacity:
+        local_hidden[local_real:] = 0
+        local_ids[local_real:] = -1
+        local_weights[local_real:] = 0
+        local_ids[local_real, 0] = 0
+    # A token-group rank can also own an entirely empty slice when the
+    # DP-local batch is smaller than the token group.
+    if token_rank * capacity >= total_tokens:
+        local_ids[0, 0] = 0
     packed, packed_count, handle, _, _ = buffer.low_latency_dispatch(
         local_hidden,
         local_ids,
@@ -485,7 +435,7 @@ def deepep_low_latency_forward(
     local_out = local_packed_forward(
         packed,
         packed_count,
-        max_routes=per_rank * local_ids.shape[1] * world,
+        max_routes=capacity * local_ids.shape[1] * world,
     )
     combined, _, _ = buffer.low_latency_combine(
         local_out,
@@ -495,7 +445,14 @@ def deepep_low_latency_forward(
         async_finish=False,
         return_recv_hook=False,
     )
-    gathered = parallel.moe_ep_group.all_gather(combined, dim=0)
+    gathered = torch.empty(
+        (token_world * combined.shape[0],) + combined.shape[1:],
+        dtype=combined.dtype,
+        device=combined.device,
+    )
+    torch.distributed.all_gather_into_tensor(
+        gathered, combined.contiguous(), group=token_group.device_group
+    )
     return gathered[:total_tokens].float()
 
 
@@ -507,14 +464,23 @@ def deepep_low_latency_prefill_forward(
     local_packed_forward,
     max_tokens: int,
     max_tokens_per_rank: int | None = None,
+    token_group=None,
+    tokens_are_sharded: bool = False,
+    gather_output: bool = False,
 ) -> torch.Tensor:
     """Token-sharded prefill through the low-latency DeepEP buffer.
 
     The MUSA runtime cannot execute normal internode dispatch on a
     ``low_latency_mode=True`` buffer, so prefill uses the same low-latency
-    dispatch/combine kernels as decode.  A prefill chunk is split into
+    dispatch/combine kernels as decode. A prefill chunk is split into
     fixed-capacity pieces; all EP ranks must pass the same
     ``max_tokens_per_rank`` so they execute the same number of collectives.
+
+    Under DP attention, ``token_group`` is the local attn-TP group. Ranks
+    that already own a token shard pass ``tokens_are_sharded=True`` and keep
+    the sharded output. A decode/idle DP rank joining a global prefill still
+    holds its full local batch, so it is sharded here and restored with one
+    group all-gather when ``gather_output=True``.
     """
     from sglang.srt.runtime_context import get_parallel
 
@@ -525,21 +491,61 @@ def deepep_low_latency_prefill_forward(
         max_tokens=max_tokens,
     )
     local_tokens = int(hidden_states.shape[0])
-    shard_capacity = max(
-        local_tokens,
-        int(max_tokens_per_rank or 0),
-        int(max_tokens),
+    token_world = int(token_group.world_size) if token_group is not None else 1
+    token_rank = (
+        int(token_group.rank_in_group) if token_group is not None else 0
     )
+    if token_group is not None and not tokens_are_sharded:
+        base, remainder = divmod(local_tokens, token_world)
+        shard_sizes = [
+            base + (1 if rank < remainder else 0)
+            for rank in range(token_world)
+        ]
+        local_shard_tokens = shard_sizes[token_rank]
+        shard_start = sum(shard_sizes[:token_rank])
+        dispatch_hidden = hidden_states[
+            shard_start : shard_start + local_shard_tokens
+        ]
+        dispatch_ids = topk_ids[
+            shard_start : shard_start + local_shard_tokens
+        ]
+        dispatch_weights = topk_weights[
+            shard_start : shard_start + local_shard_tokens
+        ]
+    else:
+        shard_sizes = None
+        local_shard_tokens = local_tokens
+        dispatch_hidden = hidden_states
+        dispatch_ids = topk_ids
+        dispatch_weights = topk_weights
+
+    if token_group is None:
+        shard_capacity = max(
+            local_tokens,
+            int(max_tokens_per_rank or 0),
+            int(max_tokens),
+        )
+    else:
+        # max_tokens_per_rank is derived from the DP-wide maximum, so every
+        # EP rank executes the same number of dispatch/combine pairs.
+        shard_capacity = max(
+            int(max_tokens_per_rank or 0),
+            int(max_tokens),
+        )
     ensure_low_latency_capacity(
         int(max_tokens), hidden_states.shape[-1], num_experts
     )
     outputs = []
     for start in range(0, shard_capacity, max_tokens):
         end = min(start + max_tokens, shard_capacity)
-        valid = max(0, min(end, local_tokens) - start)
-        chunk_hidden = hidden_states[start:min(end, local_tokens)]
-        chunk_ids = topk_ids[start:min(end, local_tokens)].to(torch.int64)
-        chunk_weights = topk_weights[start:min(end, local_tokens)].float()
+        valid = max(0, min(end, local_shard_tokens) - start)
+        chunk_hidden = dispatch_hidden[start : min(end, local_shard_tokens)]
+        chunk_ids = dispatch_ids[start : min(end, local_shard_tokens)].to(
+            torch.int64
+        )
+        chunk_weights = dispatch_weights[
+            start : min(end, local_shard_tokens)
+        ].float()
         if valid < max_tokens:
             pad = max_tokens - valid
             chunk_hidden = torch.cat(
@@ -563,6 +569,11 @@ def deepep_low_latency_prefill_forward(
                 ],
                 dim=0,
             )
+            if valid == 0:
+                # An all -1 route set leaves DeepEP's combine flags
+                # untouched on MUSA. Give an empty shard one zero-weight
+                # real route so dispatch/combine still rendezvous.
+                chunk_ids[0, 0] = 0
         packed, packed_count, handle, _, _ = buffer.low_latency_dispatch(
             chunk_hidden.to(torch.bfloat16),
             chunk_ids,
@@ -587,6 +598,40 @@ def deepep_low_latency_prefill_forward(
         )
         if valid:
             outputs.append(combined[:valid])
-    if not outputs:
-        return hidden_states.float()
-    return torch.cat(outputs, dim=0).float()
+    if outputs:
+        local_output = torch.cat(outputs, dim=0).float()
+    else:
+        local_output = torch.empty(
+            (0, hidden_states.shape[-1]),
+            dtype=torch.float32,
+            device=hidden_states.device,
+        )
+    if token_group is not None and not tokens_are_sharded and gather_output:
+        # The LL loop above must use the DP-wide prefill capacity, but the
+        # output gather only carries this DP replica's real tokens. Using
+        # shard_capacity here would all-gather the whole prefill window (many
+        # GiB for long contexts) on decode/idle ranks.
+        gather_capacity = max(shard_sizes)
+        if gather_capacity == 0:
+            return local_output
+        padded = local_output.new_zeros(
+            (gather_capacity,) + local_output.shape[1:]
+        )
+        padded[: local_output.shape[0]].copy_(local_output)
+        gathered = torch.empty(
+            (token_world * gather_capacity,) + padded.shape[1:],
+            dtype=padded.dtype,
+            device=padded.device,
+        )
+        torch.distributed.all_gather_into_tensor(
+            gathered, padded.contiguous(), group=token_group.device_group
+        )
+        chunks = gathered.split(gather_capacity, dim=0)
+        return torch.cat(
+            [
+                chunks[rank][: shard_sizes[rank]]
+                for rank in range(token_world)
+            ],
+            dim=0,
+        ).float()
+    return local_output

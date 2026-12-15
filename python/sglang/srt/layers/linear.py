@@ -1585,6 +1585,7 @@ class RowParallelLinear(LinearBase):
         *,
         use_presharded_weights: bool = False,
         use_dp_attention_reduce: bool = False,
+        direct_all_reduce: bool = False,
         parallel_group: Optional[LinearParallelGroup] = None,
         skip_block_quant_check: bool = False,
     ):
@@ -1599,6 +1600,7 @@ class RowParallelLinear(LinearBase):
         self.input_is_parallel = input_is_parallel
         self.reduce_results = reduce_results
         self.use_dp_attention_reduce = use_dp_attention_reduce
+        self.direct_all_reduce = direct_all_reduce
 
         # Divide the weight matrix along the last dimension.
         _, tp_size = get_group_rank_size(self.tp_group)
@@ -1811,7 +1813,15 @@ class RowParallelLinear(LinearBase):
             and not should_skip_mlp_all_reduce()
         ):
             if self.use_dp_attention_reduce:
-                output = get_parallel().attn_tp_group.all_reduce(output_parallel)
+                if self.direct_all_reduce:
+                    output = output_parallel.float()
+                    torch.distributed.all_reduce(
+                        output,
+                        group=get_parallel().attn_tp_group.device_group,
+                    )
+                    output = output.to(output_parallel.dtype)
+                else:
+                    output = get_parallel().attn_tp_group.all_reduce(output_parallel)
             else:
                 quantize_communications = (
                     (

@@ -237,6 +237,7 @@ class VocabParallelEmbedding(torch.nn.Module):
         enable_tp: bool = True,
         use_attn_tp_group: bool = False,
         use_presharded_weights: bool = False,
+        direct_all_reduce: bool = False,
     ):
         super().__init__()
         self.quant_config = quant_config
@@ -244,6 +245,10 @@ class VocabParallelEmbedding(torch.nn.Module):
 
         self.enable_tp = enable_tp
         self.use_attn_tp_group = use_attn_tp_group
+        # MUSA's group all-reduce can be nondeterministic for embedding
+        # outputs. Ergo opts into the direct c10d path, which is also used
+        # for its attention/dense reductions.
+        self.direct_all_reduce = direct_all_reduce
         self.tp_group = (
             _resolve_linear_group("attn_tp" if use_attn_tp_group else "tp")
             if enable_tp
@@ -522,7 +527,12 @@ class VocabParallelEmbedding(torch.nn.Module):
             and not get_attn_tp_context().input_scattered
         ):
             if self.use_attn_tp_group:
-                output_parallel = attn_tp_all_reduce(output_parallel)
+                if self.direct_all_reduce:
+                    torch.distributed.all_reduce(
+                        output_parallel, group=self.tp_group.device_group
+                    )
+                else:
+                    output_parallel = attn_tp_all_reduce(output_parallel)
             else:
                 # Reduce across all the model parallel GPUs.
                 output_parallel = tensor_model_parallel_all_reduce(output_parallel)

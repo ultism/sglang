@@ -45,6 +45,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 
 
+
 def _profile_region(name: str):
     if os.environ.get("SGLANG_ERGO_BLOCK_PROFILE") == "1":
         return torch.profiler.record_function(name)
@@ -139,7 +140,14 @@ def _gather_token_rows(
         return value
     padded = value.new_zeros((max_size,) + value.shape[1:])
     padded[: value.shape[0]].copy_(value)
-    gathered = group.all_gather(padded, dim=0)
+    gathered = torch.empty(
+        (world_size * max_size,) + padded.shape[1:],
+        dtype=padded.dtype,
+        device=padded.device,
+    )
+    torch.distributed.all_gather_into_tensor(
+        gathered, padded.contiguous(), group=group.device_group
+    )
     chunks = gathered.split(max_size, dim=0)
     return torch.cat(
         [chunks[rank][: sizes[rank]] for rank in range(world_size)], dim=0
@@ -151,12 +159,8 @@ def _reduce_scatter_token_rows(
 ) -> torch.Tensor:
     """Sum TP partial rows and keep this rank's unpadded token shard."""
     rank = int(group.rank_in_group)
-    force_all_reduce = os.environ.get("SGLANG_ERGO_SP_FORCE_AR_RS") == "1"
-    if all(size == sizes[0] for size in sizes) and not force_all_reduce:
-        if (
-            os.environ.get("SGLANG_ERGO_SP_RS_FP32") == "1"
-            and value.dtype != torch.float32
-        ):
+    if all(size == sizes[0] for size in sizes):
+        if value.dtype != torch.float32:
             output32 = torch.empty(
                 (sizes[rank],) + value.shape[1:],
                 dtype=torch.float32,
@@ -165,77 +169,61 @@ def _reduce_scatter_token_rows(
             torch.distributed.reduce_scatter_tensor(
                 output32, value.float().contiguous(), group=group.device_group
             )
-            output = output32.to(value.dtype)
-        else:
-            output = value.new_empty((sizes[rank],) + value.shape[1:])
-            torch.distributed.reduce_scatter_tensor(
-                output, value.contiguous(), group=group.device_group
-            )
-    else:
-        # MUSA's variable-size reduce-scatter can hang. Keep the token-sharded
-        # dataflow correct for odd lengths; equal-sized prefill chunks use the
-        # true reduce-scatter path above.
-        if (
-            os.environ.get("SGLANG_ERGO_SP_FORCE_AR_FP32") == "1"
-            and value.dtype != torch.float32
-        ):
-            reduced = group.all_reduce(value.float().clone()).to(value.dtype)
-        else:
-            reduced = group.all_reduce(value.clone())
-        output = _shard_token_rows(reduced, sizes, rank)
-    if os.environ.get("SGLANG_ERGO_SP_DEBUG_RS") == "1":
-        debug_value = value.float()
-        debug_output = torch.empty(
-            (sizes[rank],) + value.shape[1:],
-            dtype=torch.float32,
-            device=value.device,
-        )
+            return output32.to(value.dtype)
+        output = value.new_empty((sizes[rank],) + value.shape[1:])
         torch.distributed.reduce_scatter_tensor(
-            debug_output, debug_value.contiguous(), group=group.device_group
+            output, value.contiguous(), group=group.device_group
         )
-        reduced = group.all_reduce(debug_value.clone())
-        expected = _shard_token_rows(reduced, sizes, rank)
-        if rank == 0:
-            diff = (debug_output - expected).abs().max().item()
-            scale = expected.abs().max().item()
-            print(
-                f"ERGO_RS_CHECK tokens={value.shape[0]} "
-                f"local={output.shape[0]} max_diff={diff} "
-                f"ref_max={scale} rel={diff / max(scale, 1e-12):.3g}",
-                flush=True,
-            )
-    return output
+        return output
+    # MUSA's variable-size reduce-scatter can hang. All-reduce the full
+    # sequence and slice this rank's shard instead.
+    reduced = value.float() if value.dtype != torch.float32 else value.clone()
+    torch.distributed.all_reduce(reduced, group=group.device_group)
+    return _shard_token_rows(reduced.to(value.dtype), sizes, rank)
 
 
 def _token_sharded_mlp(module, value, sizes, group):
     """Run a TP-sharded MLP on the full sequence, then re-shard tokens."""
     full_value = _gather_token_rows(value, sizes, group)
     full_output = module(full_value, skip_all_reduce=True)
-    output = _reduce_scatter_token_rows(full_output, sizes, group)
-    if os.environ.get("SGLANG_ERGO_SP_DEBUG_MLP") == "1":
-        debug_value = full_output.float()
-        debug_output = torch.empty(
-            (sizes[int(group.rank_in_group)],) + full_output.shape[1:],
-            dtype=torch.float32,
-            device=full_output.device,
-        )
-        torch.distributed.reduce_scatter_tensor(
-            debug_output, debug_value.contiguous(), group=group.device_group
-        )
-        reduced = group.all_reduce(debug_value.clone())
-        expected = _shard_token_rows(
-            reduced, sizes, int(group.rank_in_group)
-        )
-        if int(group.rank_in_group) == 0:
-            diff = (debug_output - expected).abs().max().item()
-            scale = expected.abs().max().item()
-            print(
-                f"ERGO_MLP_RS_CHECK tokens={full_output.shape[0]} "
-                f"local={output.shape[0]} max_diff={diff} "
-                f"ref_max={scale} rel={diff / max(scale, 1e-12):.3g}",
-                flush=True,
-            )
-    return output
+    return _reduce_scatter_token_rows(full_output, sizes, group)
+
+
+def _attention_token_group():
+    """Group that owns one attention-DP replica's token sequence."""
+    from sglang.srt.runtime_context import get_parallel
+
+    return get_parallel().attn_tp_group
+
+
+def _topk_all_rows(hidden_states: torch.Tensor) -> torch.Tensor:
+    """Disable TopK's per-rank shard masking for Ergo's full-batch routing.
+
+    Ergo computes router logits for the full DP-local batch on every attn-TP
+    rank and only then shards tokens for A2A dispatch.  The generic
+    ``num_token_non_padded`` is a per-rank shard width, so using it here would
+    mask real rows on every rank except the one owning row zero.
+    """
+    return torch.tensor(
+        hidden_states.shape[0], dtype=torch.int32, device=hidden_states.device
+    )
+
+
+def _global_token_count(forward_batch, local_tokens: int) -> int:
+    """Largest token count of any DP replica in this forward.
+
+    DeepEP collective geometry must be identical on every EP rank, including
+    ranks whose own DP replica is idle.  The scheduler publishes the per-DP
+    counts on the forward batch; fall back to the local count outside DP.
+    """
+    counts = (
+        getattr(forward_batch, "global_num_tokens_cpu", None)
+        if forward_batch is not None
+        else None
+    )
+    if counts:
+        return max(int(count) for count in counts)
+    return int(local_tokens)
 
 
 def _use_token_sharded_prefill(forward_batch) -> bool:
@@ -252,13 +240,18 @@ def _use_token_sharded_prefill(forward_batch) -> bool:
         forward_batch.forward_mode.is_target_verify()
         and os.environ.get("SGLANG_ERGO_TARGET_VERIFY_DECODE", "0") == "1"
         and forward_batch.input_ids is not None
-        and forward_batch.input_ids.shape[0]
+        and _global_token_count(
+            forward_batch, forward_batch.input_ids.shape[0]
+        )
         <= 4 * int(getattr(parallel, "moe_ep_size", 1))
     ):
         return False
+    # Under DP attention each attn-TP group owns a different sequence.  The
+    # token-sharded dataflow must stay inside that group; the full TP group
+    # would mix tokens from different DP replicas.
     return (
         int(getattr(parallel, "moe_ep_size", 1)) > 1
-        and int(getattr(parallel.tp_group, "world_size", 1)) > 1
+        and int(getattr(parallel.attn_tp_group, "world_size", 1)) > 1
     )
 
 
@@ -398,6 +391,11 @@ class ErgoAttention(nn.Module):
             bias=False,
             prefix=add_prefix("wo", prefix),
             parallel_group="attn_tp",
+            # DP attention must reduce only the local attn-TP group; the
+            # generic TP all-reduce would wait on other DP replicas (idle
+            # ranks return before entering attention).
+            use_dp_attention_reduce=True,
+            direct_all_reduce=True,
         )
         self.q_norm = ErgoRMSNorm(config.head_dim, config.rms_norm_eps)
         self.k_norm = ErgoRMSNorm(config.head_dim, config.rms_norm_eps)
@@ -478,6 +476,8 @@ class ErgoDense(nn.Module):
             bias=False,
             prefix=add_prefix("down", prefix),
             parallel_group="attn_tp",
+            use_dp_attention_reduce=True,
+            direct_all_reduce=True,
         )
 
     def forward(
@@ -956,67 +956,64 @@ class ErgoMoE(nn.Module):
         token_sharded: bool = False,
         positions: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if hidden_states.shape[0] == 0:
-            if _sglang_ep_dispatch_algorithm() == "lp":
-                from sglang.srt.eplb.lplb_solver import get_global_lplb_solver
+        from sglang.srt.runtime_context import get_parallel
 
-                solver = get_global_lplb_solver(self.layer_id)
-                if solver is not None:
-                    topk = self.topk_router.topk_config.top_k
-                    solver.solve(
-                        torch.empty(
-                            (0, topk),
-                            dtype=torch.int32,
-                            device=hidden_states.device,
-                        )
-                    )
-            return hidden_states
-        with _profile_region("ergo_router"):
-            use_router_gemm = (
-                os.environ.get("SGLANG_ERGO_ROUTER_GEMM", "1") == "1"
-                and hidden_states.shape[0]
-                <= int(
-                    os.environ.get("SGLANG_ERGO_ROUTER_GEMM_MAX_TOKENS", "256")
-                )
-                and hidden_states.dtype == torch.bfloat16
-                and self.gate_kernel.dtype == torch.bfloat16
+        parallel = get_parallel()
+        if parallel.attn_dp_size > 1 and forward_batch is not None:
+            # MoE collectives span every EP rank, so all DP replicas must
+            # choose the same dispatch mode.  The scheduler publishes a
+            # DP-wide MoE mode for this purpose; local forward_mode would let
+            # one DP rank enter prefill while another enters decode and
+            # deadlock the EP collective.
+            global_mode = getattr(
+                forward_batch, "moe_global_forward_mode", None
             )
-            if use_router_gemm:
-                from sglang.kernels.ergo_musa_ops import router_gemm_shared
+            if global_mode is None:
+                from sglang.srt.model_executor.forward_mode import ForwardMode
 
-                logits = torch.empty(
-                    hidden_states.shape[0],
-                    self.gate_kernel.shape[0],
-                    dtype=torch.float32,
-                    device=hidden_states.device,
+                global_mode = (
+                    ForwardMode.EXTEND
+                    if getattr(forward_batch, "is_extend_in_batch", False)
+                    else ForwardMode.DECODE
                 )
-                router_gemm_shared(hidden_states, self.gate_kernel, logits)
-            else:
-                logits = torch.matmul(
-                    hidden_states.float(), self.gate_kernel.float().t()
-                )
+            effective_mode = global_mode
+        else:
+            effective_mode = (
+                forward_batch.forward_mode if forward_batch is not None else None
+            )
+        global_tokens = _global_token_count(
+            forward_batch, hidden_states.shape[0]
+        )
+        idle_dp_rank = hidden_states.shape[0] == 0
+        if idle_dp_rank:
+            if global_tokens == 0:
+                return hidden_states
+            # Another DP replica has work.  Stay in the EP collectives with
+            # an empty routing result so DeepEP can pad this rank's shard.
             max_decode_tokens = int(
                 os.environ.get("SGLANG_ERGO_DEEPEP_DECODE_MAX_TOKENS", "8")
             )
-            max_verify_tokens = int(
-                os.environ.get("SGLANG_ERGO_DEEPEP_VERIFY_MAX_TOKENS", "64")
+            max_verify_tokens = max(
+                int(
+                    os.environ.get("SGLANG_ERGO_DEEPEP_VERIFY_MAX_TOKENS", "64")
+                ),
+                4 * self.experts.ep_size,
             )
             is_verify_decode_lp = (
-                forward_batch is not None
-                and forward_batch.forward_mode.is_target_verify()
+                effective_mode is not None
+                and effective_mode.is_target_verify()
                 and os.environ.get("SGLANG_ERGO_TARGET_VERIFY_DECODE", "0")
                 == "1"
-                and positions is not None
-                and positions.shape[0] <= 4 * self.experts.ep_size
+                and global_tokens <= 4 * self.experts.ep_size
             )
             use_decode_lp_bypass = (
                 os.environ.get("SGLANG_ERGO_DECODE_STATIC_LP_BYPASS", "1") == "1"
-                and forward_batch is not None
+                and effective_mode is not None
                 and (
-                    forward_batch.forward_mode.is_decode()
+                    effective_mode.is_decode()
                     or is_verify_decode_lp
                 )
-                and hidden_states.shape[0]
+                and global_tokens
                 <= (
                     max_verify_tokens
                     if is_verify_decode_lp
@@ -1027,119 +1024,229 @@ class ErgoMoE(nn.Module):
                     )
                 )
             )
-            # Decode must not run the LP solver (one EP all-reduce plus IPM per
-            # layer), but it should still use EPLB's redundant replicas.  Pick
-            # a replica deterministically from token position and logical
-            # expert id; this is graph-safe and has no collective.
-            replica_spread_mode = os.environ.get(
-                "SGLANG_ERGO_DECODE_REPLICA_SPREAD", "0"
-            )
-            use_decode_replica_spread = (
-                use_decode_lp_bypass
-                and replica_spread_mode in ("1", "2")
-                and os.environ.get("SGLANG_ERGO_EPLB_PRIMARY_ONLY", "0") != "1"
-                and self.experts.uses_physical_dispatch
-            )
-            if use_decode_replica_spread:
-                # TopK resolves a missing dispatch-info argument to the global
-                # LP config, so pass an explicit identity static map to keep
-                # the ids logical without invoking the LP solver.
-                if not self._decode_replica_dispatch_info_ready:
-                    self._decode_replica_dispatch_info_ready = True
-                    from dataclasses import replace
+            # Match the non-idle TopK path: it enters the LP all-reduce only
+            # when it is not using a static/identity dispatch map.  Calling
+            # empty_topk_output() unconditionally would add an extra collective
+            # on idle ranks during decode.
+            if (
+                _sglang_ep_dispatch_algorithm() == "lp"
+                and not use_decode_lp_bypass
+            ):
+                from sglang.srt.eplb.lplb_solver import get_global_lplb_solver
 
-                    from sglang.srt.eplb.expert_location_dispatch import (
-                        ExpertLocationDispatchInfo,
-                    )
-
-                    info = ExpertLocationDispatchInfo.init_new(self.layer_id)
-                    if info is not None:
-                        logical_count = (
-                            info.partial_logical_to_all_physical_map.shape[0]
-                        )
-                        identity = torch.arange(
-                            logical_count,
-                            dtype=torch.long,
+                solver = get_global_lplb_solver(self.layer_id)
+                if solver is not None:
+                    solver.solve(
+                        torch.empty(
+                            (0, self.topk_router.topk_config.top_k),
+                            dtype=torch.int32,
                             device=hidden_states.device,
                         )
-                        self._decode_replica_dispatch_info = replace(
-                            info,
-                            ep_dispatch_algorithm="static",
-                            partial_logical_to_rank_dispatch_physical_map=identity,
-                        )
-                        # This map is already collapsed per rank to local /
-                        # same-node replicas when available.  Spreading inside
-                        # it preserves locality instead of spraying tokens to
-                        # every global replica.
-                        self._decode_replica_candidates = (
-                            info.partial_logical_to_all_physical_map
-                        )
-                        self._decode_replica_num_valid = (
-                            info.partial_logical_to_all_physical_map_num_valid
-                        )
-                if self._decode_replica_dispatch_info is not None:
-                    topk = self.topk_router(
-                        hidden_states,
-                        logits,
-                        expert_location_dispatch_info=(
-                            self._decode_replica_dispatch_info
-                        ),
                     )
+            from sglang.srt.layers.moe.topk import StandardTopKOutput
+
+            topk_width = (
+                self.topk_router.topk_config.top_k
+                - self.topk_router.topk_config.num_shared_topk_slots
+            )
+            topk = StandardTopKOutput(
+                topk_weights=torch.empty(
+                    (0, topk_width),
+                    dtype=torch.float32,
+                    device=hidden_states.device,
+                ),
+                topk_ids=torch.full(
+                    (0, topk_width),
+                    -1,
+                    dtype=torch.int32,
+                    device=hidden_states.device,
+                ),
+                router_logits=torch.empty(
+                    (0, topk_width),
+                    dtype=torch.float32,
+                    device=hidden_states.device,
+                ),
+            )
+            replica_spread_mode = "0"
+            use_decode_replica_spread = False
+        if not idle_dp_rank:
+            with _profile_region("ergo_router"):
+                use_router_gemm = (
+                    os.environ.get("SGLANG_ERGO_ROUTER_GEMM", "1") == "1"
+                    and hidden_states.shape[0]
+                    <= int(
+                        os.environ.get("SGLANG_ERGO_ROUTER_GEMM_MAX_TOKENS", "256")
+                    )
+                    and hidden_states.dtype == torch.bfloat16
+                    and self.gate_kernel.dtype == torch.bfloat16
+                )
+                if use_router_gemm:
+                    from sglang.kernels.ergo_musa_ops import router_gemm_shared
+
+                    logits = torch.empty(
+                        hidden_states.shape[0],
+                        self.gate_kernel.shape[0],
+                        dtype=torch.float32,
+                        device=hidden_states.device,
+                    )
+                    router_gemm_shared(hidden_states, self.gate_kernel, logits)
                 else:
-                    topk = self.topk_router(hidden_states, logits)
-            elif use_decode_lp_bypass and self.experts.uses_physical_dispatch:
-                if not self._decode_static_dispatch_info_ready:
-                    self._decode_static_dispatch_info_ready = True
-                    from dataclasses import replace
-
-                    from sglang.srt.eplb.expert_location_dispatch import (
-                        ExpertLocationDispatchInfo,
+                    logits = torch.matmul(
+                        hidden_states.float(), self.gate_kernel.float().t()
                     )
+                max_decode_tokens = int(
+                    os.environ.get("SGLANG_ERGO_DEEPEP_DECODE_MAX_TOKENS", "8")
+                )
+                max_verify_tokens = max(
+                    int(
+                        os.environ.get(
+                            "SGLANG_ERGO_DEEPEP_VERIFY_MAX_TOKENS", "64"
+                        )
+                    ),
+                    4 * self.experts.ep_size,
+                )
+                is_verify_decode_lp = (
+                    effective_mode is not None
+                    and effective_mode.is_target_verify()
+                    and os.environ.get("SGLANG_ERGO_TARGET_VERIFY_DECODE", "0")
+                    == "1"
+                    and global_tokens <= 4 * self.experts.ep_size
+                )
+                use_decode_lp_bypass = (
+                    os.environ.get("SGLANG_ERGO_DECODE_STATIC_LP_BYPASS", "1") == "1"
+                    and effective_mode is not None
+                    and (
+                        effective_mode.is_decode()
+                        or is_verify_decode_lp
+                    )
+                    and _global_token_count(
+                        forward_batch, hidden_states.shape[0]
+                    )
+                    <= (
+                        max_verify_tokens
+                        if is_verify_decode_lp
+                        else int(
+                            os.environ.get(
+                                "SGLANG_ERGO_DECODE_STATIC_LP_BYPASS_TOKENS", "8"
+                            )
+                        )
+                    )
+                )
+                # Decode must not run the LP solver (one EP all-reduce plus IPM per
+                # layer), but it should still use EPLB's redundant replicas.  Pick
+                # a replica deterministically from token position and logical
+                # expert id; this is graph-safe and has no collective.
+                replica_spread_mode = os.environ.get(
+                    "SGLANG_ERGO_DECODE_REPLICA_SPREAD", "0"
+                )
+                use_decode_replica_spread = (
+                    use_decode_lp_bypass
+                    and replica_spread_mode in ("1", "2")
+                    and os.environ.get("SGLANG_ERGO_EPLB_PRIMARY_ONLY", "0") != "1"
+                    and self.experts.uses_physical_dispatch
+                )
+                if use_decode_replica_spread:
+                    # TopK resolves a missing dispatch-info argument to the global
+                    # LP config, so pass an explicit identity static map to keep
+                    # the ids logical without invoking the LP solver.
+                    if not self._decode_replica_dispatch_info_ready:
+                        self._decode_replica_dispatch_info_ready = True
+                        from dataclasses import replace
 
-                    info = ExpertLocationDispatchInfo.init_new(self.layer_id)
-                    if info is not None:
-                        primary = info.partial_logical_to_all_physical_map[:, 0]
-                        self._decode_static_dispatch_info = replace(
-                            info,
-                            ep_dispatch_algorithm="static",
-                            partial_logical_to_rank_dispatch_physical_map=(
-                                primary.contiguous()
+                        from sglang.srt.eplb.expert_location_dispatch import (
+                            ExpertLocationDispatchInfo,
+                        )
+
+                        info = ExpertLocationDispatchInfo.init_new(self.layer_id)
+                        if info is not None:
+                            logical_count = (
+                                info.partial_logical_to_all_physical_map.shape[0]
+                            )
+                            identity = torch.arange(
+                                logical_count,
+                                dtype=torch.long,
+                                device=hidden_states.device,
+                            )
+                            self._decode_replica_dispatch_info = replace(
+                                info,
+                                ep_dispatch_algorithm="static",
+                                partial_logical_to_rank_dispatch_physical_map=identity,
+                            )
+                            # This map is already collapsed per rank to local /
+                            # same-node replicas when available.  Spreading inside
+                            # it preserves locality instead of spraying tokens to
+                            # every global replica.
+                            self._decode_replica_candidates = (
+                                info.partial_logical_to_all_physical_map
+                            )
+                            self._decode_replica_num_valid = (
+                                info.partial_logical_to_all_physical_map_num_valid
+                            )
+                    if self._decode_replica_dispatch_info is not None:
+                        topk = self.topk_router(
+                            hidden_states,
+                            logits,
+                            num_token_non_padded=_topk_all_rows(hidden_states),
+                            expert_location_dispatch_info=(
+                                self._decode_replica_dispatch_info
                             ),
                         )
-                if self._decode_static_dispatch_info is not None:
+                    else:
+                        topk = self.topk_router(
+                            hidden_states,
+                            logits,
+                            num_token_non_padded=_topk_all_rows(hidden_states),
+                        )
+                elif use_decode_lp_bypass and self.experts.uses_physical_dispatch:
+                    if not self._decode_static_dispatch_info_ready:
+                        self._decode_static_dispatch_info_ready = True
+                        from dataclasses import replace
+
+                        from sglang.srt.eplb.expert_location_dispatch import (
+                            ExpertLocationDispatchInfo,
+                        )
+
+                        info = ExpertLocationDispatchInfo.init_new(self.layer_id)
+                        if info is not None:
+                            primary = info.partial_logical_to_all_physical_map[:, 0]
+                            self._decode_static_dispatch_info = replace(
+                                info,
+                                ep_dispatch_algorithm="static",
+                                partial_logical_to_rank_dispatch_physical_map=(
+                                    primary.contiguous()
+                                ),
+                            )
+                    if self._decode_static_dispatch_info is not None:
+                        topk = self.topk_router(
+                            hidden_states,
+                            logits,
+                            num_token_non_padded=_topk_all_rows(hidden_states),
+                            expert_location_dispatch_info=(
+                                self._decode_static_dispatch_info
+                            ),
+                        )
+                    else:
+                        topk = self.topk_router(
+                            hidden_states,
+                            logits,
+                            num_token_non_padded=_topk_all_rows(hidden_states),
+                        )
+                else:
                     topk = self.topk_router(
                         hidden_states,
                         logits,
-                        expert_location_dispatch_info=(
-                            self._decode_static_dispatch_info
-                        ),
+                        num_token_non_padded=_topk_all_rows(hidden_states),
                     )
-                else:
-                    topk = self.topk_router(hidden_states, logits)
-            else:
-                topk = self.topk_router(hidden_states, logits)
         if token_sharded:
-            from sglang.srt.runtime_context import get_parallel
-
-            tp_group = get_parallel().tp_group
+            token_group = _attention_token_group()
             sizes = _token_sizes(
-                positions.shape[0], int(tp_group.world_size)
+                positions.shape[0], int(token_group.world_size)
             )
             route_positions = _shard_token_rows(
-                positions, sizes, int(tp_group.rank_in_group)
+                positions, sizes, int(token_group.rank_in_group)
             )
         else:
             route_positions = positions
-        topk_debug_dir = os.environ.get("SGLANG_ERGO_DEBUG_TOPK_DIR")
-        if topk_debug_dir and forward_batch.forward_mode.is_extend():
-            os.makedirs(topk_debug_dir, exist_ok=True)
-            torch.save(
-                topk.topk_ids.detach().cpu(),
-                os.path.join(
-                    topk_debug_dir,
-                    f"layer{self.layer_id}_rank{torch.distributed.get_rank()}.pt",
-                ),
-            )
         if use_decode_replica_spread:
             logical_ids = topk.topk_ids.long()
             candidates = self._decode_replica_candidates[logical_ids]
@@ -1214,37 +1321,33 @@ class ErgoMoE(nn.Module):
                     ),
                 )
         backend = os.environ.get("SGLANG_ERGO_EP_BACKEND", "allreduce").lower()
-        is_target_verify = (
-            forward_batch is not None
-            and forward_batch.forward_mode.is_target_verify()
-        )
         use_verify_decode = (
-            is_target_verify
+            effective_mode is not None
+            and effective_mode.is_target_verify()
             and os.environ.get("SGLANG_ERGO_TARGET_VERIFY_DECODE", "0") == "1"
             # Verify batch sizes use their actual per-rank low-latency
             # capacity.  MUSA DeepEP hangs when a buffer switches down to a
             # smaller capacity between calls, so the graph runner prepares it
             # outside capture/replay.
-            and positions is not None
-            and positions.shape[0] <= 4 * self.experts.ep_size
+            and global_tokens <= 4 * self.experts.ep_size
         )
         use_deepep_prefill = (
             backend == "deepep"
             and self.experts.ep_size > 1
-            and forward_batch is not None
-            and forward_batch.forward_mode.is_extend()
+            and effective_mode is not None
+            and effective_mode.is_extend()
             and not use_verify_decode
         )
         use_deepep_decode = (
             backend == "deepep"
             and self.experts.ep_size > 1
-            and forward_batch is not None
+            and effective_mode is not None
             and (
-                forward_batch.forward_mode.is_decode()
+                effective_mode.is_decode()
                 or use_verify_decode
             )
             and os.environ.get("SGLANG_ERGO_DEEPEP_DECODE", "0") == "1"
-            and hidden_states.shape[0]
+            and _global_token_count(forward_batch, hidden_states.shape[0])
             <= (max_verify_tokens if use_verify_decode else max_decode_tokens)
         )
         if token_sharded and not use_deepep_prefill:
@@ -1258,13 +1361,43 @@ class ErgoMoE(nn.Module):
                     deepep_low_latency_prefill_forward,
                 )
 
-                if token_sharded:
+                from sglang.srt.runtime_context import get_parallel
+
+                parallel = get_parallel()
+                prefill_token_group = None
+                prefill_tokens_are_sharded = token_sharded
+                prefill_gather_output = False
+                if parallel.attn_dp_size > 1:
+                    # All EP ranks must iterate the same number of prefill
+                    # chunks even when their DP replica owns a different
+                    # number of tokens (including zero).
+                    prefill_token_group = parallel.attn_tp_group
+                    token_world = int(parallel.attn_tp_size)
+                    max_tokens_per_rank = max(
+                        1,
+                        (
+                            _global_token_count(
+                                forward_batch, hidden_states.shape[0]
+                            )
+                            + token_world
+                            - 1
+                        )
+                        // token_world,
+                    )
+                    # A decode/idle DP rank joins the global prefill path
+                    # with its full local batch.  Shard it inside the
+                    # dispatcher and restore it after combine; prefill ranks
+                    # already hold an attn-TP token shard and keep it.
+                    prefill_tokens_are_sharded = bool(token_sharded)
+                    prefill_gather_output = not token_sharded
+                elif token_sharded:
                     max_tokens_per_rank = max(sizes)
                 else:
                     max_tokens_per_rank = hidden_states.shape[0]
                 prefill_step = _prefill_max_tokens()
                 if (
-                    forward_batch.forward_mode.is_target_verify()
+                    effective_mode is not None
+                    and effective_mode.is_target_verify()
                     and not token_sharded
                 ):
                     # A single-request verify window is 9 tokens, not a prefill
@@ -1284,6 +1417,9 @@ class ErgoMoE(nn.Module):
                         self.experts.forward_packed,
                         prefill_step,
                         max_tokens_per_rank=max_tokens_per_rank,
+                        token_group=prefill_token_group,
+                        tokens_are_sharded=prefill_tokens_are_sharded,
+                        gather_output=prefill_gather_output,
                     )
             else:
                 from sglang.srt.models.ergo_deepep import deepep_normal_forward
@@ -1304,6 +1440,32 @@ class ErgoMoE(nn.Module):
                 verify_low_latency_capacity,
             )
 
+            from sglang.srt.runtime_context import get_parallel
+
+            parallel = get_parallel()
+            if parallel.attn_dp_size > 1:
+                token_group = parallel.attn_tp_group
+                token_world = int(parallel.attn_tp_size)
+                global_tokens = _global_token_count(
+                    forward_batch, hidden_states.shape[0]
+                )
+                if use_verify_decode:
+                    min_capacity = verify_low_latency_capacity(
+                        global_tokens, token_world
+                    )
+                else:
+                    min_capacity = max(
+                        1, (global_tokens + token_world - 1) // token_world
+                    )
+            else:
+                token_group = None
+                min_capacity = (
+                    verify_low_latency_capacity(
+                        positions.shape[0], self.experts.ep_size
+                    )
+                    if use_verify_decode
+                    else 1
+                )
             with _profile_region("ergo_deepep_dispatch_combine"):
                 routed = deepep_low_latency_forward(
                     hidden_states,
@@ -1316,12 +1478,10 @@ class ErgoMoE(nn.Module):
                     # outside capture/replay when the batch shape changes, so
                     # verify can use its actual per-rank token count instead
                     # of the old fixed capacity-4 floor.
-                    min_capacity=(
-                        verify_low_latency_capacity(
-                            positions.shape[0], self.experts.ep_size
-                        )
-                        if use_verify_decode
-                        else 1
+                    min_capacity=min_capacity,
+                    token_group=token_group,
+                    real_tokens=getattr(
+                        forward_batch, "_original_num_tokens", None
                     ),
                 )
         else:
@@ -1333,9 +1493,15 @@ class ErgoMoE(nn.Module):
                 )
             if self.experts.ep_size > 1:
                 # Fallback decode path: every rank evaluates its local experts
-                # for all tokens, then sums the partial outputs.
+                # for all tokens, then sums the partial outputs.  It is only
+                # valid when every EP rank holds the same token batch.
                 from sglang.srt.runtime_context import get_parallel
 
+                if get_parallel().attn_dp_size > 1:
+                    raise RuntimeError(
+                        "Ergo DP attention requires the DeepEP A2A path; "
+                        "the all-reduce EP fallback would mix DP tokens."
+                    )
                 with _profile_region("ergo_ep_allreduce"):
                     if (
                         os.environ.get("SGLANG_ERGO_EP_ALLREDUCE_DTYPE", "fp32")
@@ -1347,46 +1513,68 @@ class ErgoMoE(nn.Module):
                         ).float()
                     else:
                         routed = get_parallel().moe_ep_group.all_reduce(routed)
-        if (
-            os.environ.get("SGLANG_ERGO_DEBUG_COMPARE_EP") == "1"
-            and use_deepep
-            and not token_sharded
-        ):
+        from sglang.srt.runtime_context import get_parallel
+
+        with _profile_region("ergo_shared_expert"):
             from sglang.srt.runtime_context import get_parallel
 
-            reference_ids = (
-                dispatch_ids if use_decode_replica_spread else topk.topk_ids
-            )
-            reference = self.experts(
-                hidden_states, reference_ids, topk.topk_weights
-            )
-            reference = get_parallel().moe_ep_group.all_reduce(reference)
-            if torch.distributed.get_rank() == 0:
-                diff = (routed - reference).abs().max().item()
-                print(
-                    f"ERGO_EP_COMPARE layer={self.layer_id} "
-                    f"max_diff={diff}",
-                    flush=True,
+            parallel = get_parallel()
+            if token_sharded:
+                # Prefill already holds one token shard per attn-TP rank.
+                if self.shared_expert_tp_size > 1:
+                    # The shared-TP group owns a contiguous slice of the
+                    # attn-TP token shards. Gather only those rows so every
+                    # TP rank reduces partials for the same tokens, then
+                    # scatter back to the local token shard.
+                    tp_ranks = list(token_group.ranks)
+                    shared_sizes = [
+                        sizes[tp_ranks.index(rank)]
+                        for rank in self.shared_expert_tp_group.ranks
+                    ]
+                    shared = _token_sharded_mlp(
+                        self.shared_expert,
+                        hidden_states,
+                        shared_sizes,
+                        self.shared_expert_tp_group,
+                    )
+                else:
+                    # Replicated shared expert + token shard = pure SP.
+                    shared = self.shared_expert(hidden_states)
+            elif (
+                parallel.attn_dp_size > 1
+                and os.environ.get("SGLANG_ERGO_DECODE_SHARED_SP", "1") == "1"
+            ):
+                # Decode/verify-decode holds a full DP-local batch on every
+                # attn-TP rank.  Shard it before the shared expert so each
+                # rank only computes its local tokens, then restore the full
+                # DP-local batch for the residual path.  This is the shared-
+                # expert SP path; attention is untouched.
+                token_group = parallel.attn_tp_group
+                sizes = _token_sizes(
+                    hidden_states.shape[0], int(token_group.world_size)
                 )
-        with _profile_region("ergo_shared_expert"):
-            if self.shared_expert_tp_size > 1 and token_sharded:
-                # The shared-TP group owns a contiguous slice of the TP token
-                # shards. Gather only those rows so every TP rank reduces
-                # partials for the same tokens, then scatter back.
-                tp_ranks = list(tp_group.ranks)
-                shared_sizes = [
-                    sizes[tp_ranks.index(rank)]
-                    for rank in self.shared_expert_tp_group.ranks
-                ]
-                shared = _token_sharded_mlp(
-                    self.shared_expert,
-                    hidden_states,
-                    shared_sizes,
-                    self.shared_expert_tp_group,
+                local_hidden = _shard_token_rows(
+                    hidden_states, sizes, int(token_group.rank_in_group)
+                )
+                if self.shared_expert_tp_size > 1:
+                    tp_ranks = list(token_group.ranks)
+                    shared_sizes = [
+                        sizes[tp_ranks.index(rank)]
+                        for rank in self.shared_expert_tp_group.ranks
+                    ]
+                    shared_local = _token_sharded_mlp(
+                        self.shared_expert,
+                        local_hidden,
+                        shared_sizes,
+                        self.shared_expert_tp_group,
+                    )
+                else:
+                    shared_local = self.shared_expert(local_hidden)
+                shared = _gather_token_rows(
+                    shared_local, sizes, token_group
                 )
             else:
-                # Replicated: local token rows need no collective. Explicit
-                # shared TP in decode reduces across its (smaller) subgroup.
+                # No DP, or shared SP explicitly disabled for A/B.
                 shared = self.shared_expert(hidden_states)
             shared = self.shared_expert_output_norm(shared)
         return _bf16(shared + routed)
@@ -1421,21 +1609,13 @@ class ErgoBlock(nn.Module):
         token_sharded=False,
     ):
         if token_sharded:
-            from sglang.srt.runtime_context import get_parallel
-
-            tp_group = get_parallel().tp_group
+            token_group = _attention_token_group()
             sizes = _token_sizes(
-                positions.shape[0], int(tp_group.world_size)
+                positions.shape[0], int(token_group.world_size)
             )
             attention_input = _gather_token_rows(
-                attention_input, sizes, tp_group
+                attention_input, sizes, token_group
             )
-
-        def _full_rows(value):
-            if not token_sharded:
-                return value
-            return _gather_token_rows(value, sizes, tp_group)
-
         with _profile_region("ergo_attention"):
             attention_output = self.attention(
                 attention_input,
@@ -1443,26 +1623,6 @@ class ErgoBlock(nn.Module):
                 forward_batch,
                 token_sharded=token_sharded,
             )
-        block_debug_dir = os.environ.get("SGLANG_ERGO_DEBUG_BLOCK_DIR")
-        if (
-            block_debug_dir
-            and self.attention.layer_id == 0
-            and forward_batch.forward_mode.is_extend()
-        ):
-            full_attention_output = _full_rows(attention_output)
-            if torch.distributed.get_rank() == 0:
-                os.makedirs(block_debug_dir, exist_ok=True)
-                torch.save(
-                    {
-                        "attention_input": attention_input.detach()
-                        .float()
-                        .cpu(),
-                        "attention_output": full_attention_output.detach()
-                        .float()
-                        .cpu(),
-                    },
-                    os.path.join(block_debug_dir, "attention.pt"),
-                )
         with _profile_region("ergo_attention_residual"):
             attention_branch = self.post_attention_norm(attention_output)
             residual = self.post_attention_residual(attention_branch, residual)
@@ -1477,29 +1637,10 @@ class ErgoBlock(nn.Module):
                 )
             elif token_sharded:
                 ffn_output = _token_sharded_mlp(
-                    self.feed_forward, ffn_input, sizes, tp_group
+                    self.feed_forward, ffn_input, sizes, token_group
                 )
             else:
                 ffn_output = self.feed_forward(ffn_input)
-            if (
-                block_debug_dir
-                and self.attention.layer_id == 0
-                and forward_batch.forward_mode.is_extend()
-            ):
-                full_ffn_input = _full_rows(ffn_input)
-                full_ffn_output = _full_rows(ffn_output)
-                if torch.distributed.get_rank() == 0:
-                    torch.save(
-                        {
-                            "ffn_input": full_ffn_input.detach()
-                            .float()
-                            .cpu(),
-                            "ffn_output": full_ffn_output.detach()
-                            .float()
-                            .cpu(),
-                        },
-                        os.path.join(block_debug_dir, "ffn.pt"),
-                    )
             ffn_branch = self.post_ffn_norm(ffn_output)
             residual = self.post_ffn_residual(ffn_branch, residual)
         return residual, next_norm(residual).to(attention_input.dtype)
@@ -1509,11 +1650,15 @@ class ErgoModel(nn.Module):
     def __init__(self, config: ErgoConfig, prefix: str = "") -> None:
         super().__init__()
         self.compute_dtype = torch.get_default_dtype()
+        from sglang.srt.runtime_context import get_parallel
+
         self.tok_embeddings = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
             params_dtype=torch.float32,
             prefix=add_prefix("tok_embeddings", prefix),
+            use_attn_tp_group=get_parallel().attn_dp_enabled,
+            direct_all_reduce=True,
         )
         self.layers = nn.ModuleList(
             ErgoBlock(config, layer_id, add_prefix(f"layers.{layer_id}", prefix))
@@ -1530,25 +1675,19 @@ class ErgoModel(nn.Module):
         ).float()
         total_tokens = residual.shape[0]
         token_sharded = _use_token_sharded_prefill(forward_batch)
-        tp_group = None
+        token_group = None
         sizes = None
         if token_sharded:
-            from sglang.srt.runtime_context import get_parallel
-
-            tp_group = get_parallel().tp_group
-            if total_tokens < int(tp_group.world_size):
+            token_group = _attention_token_group()
+            global_tokens = _global_token_count(forward_batch, total_tokens)
+            if global_tokens < int(token_group.world_size):
                 token_sharded = False
         if token_sharded:
-            sizes = _token_sizes(total_tokens, int(tp_group.world_size))
+            sizes = _token_sizes(total_tokens, int(token_group.world_size))
             residual = _shard_token_rows(
-                residual, sizes, int(tp_group.rank_in_group)
+                residual, sizes, int(token_group.rank_in_group)
             )
         hidden = self.layers[0].attention_norm(residual).to(self.compute_dtype)
-        dump_dir = os.environ.get("SGLANG_ERGO_DEBUG_HIDDEN_DIR")
-        if dump_dir and not forward_batch.forward_mode.is_extend():
-            dump_dir = None
-        if dump_dir:
-            os.makedirs(dump_dir, exist_ok=True)
         aux_hidden_states = AuxHiddenStateList()
         for index, layer in enumerate(self.layers):
             next_norm = (
@@ -1565,34 +1704,16 @@ class ErgoModel(nn.Module):
                     next_norm,
                     token_sharded=token_sharded,
                 )
-            if dump_dir:
-                dump_residual = residual
-                dump_hidden = hidden
-                if token_sharded:
-                    dump_residual = _gather_token_rows(
-                        dump_residual, sizes, tp_group
-                    )
-                    dump_hidden = _gather_token_rows(
-                        dump_hidden, sizes, tp_group
-                    )
-                if torch.distributed.get_rank() == 0:
-                    torch.save(
-                        {
-                            "residual": dump_residual.detach().float().cpu(),
-                            "hidden": dump_hidden.detach().float().cpu(),
-                        },
-                        os.path.join(dump_dir, f"layer{index}.pt"),
-                    )
             if index in self.layers_to_capture:
                 # DSpark consumes the residual stream after the selected
                 # layers (HF-style hidden states), not the next layer's
                 # normalized input. The draft fc is BF16.
                 captured = residual
                 if token_sharded:
-                    captured = _gather_token_rows(captured, sizes, tp_group)
+                    captured = _gather_token_rows(captured, sizes, token_group)
                 aux_hidden_states.capture(captured.to(self.compute_dtype))
         if token_sharded:
-            hidden = _gather_token_rows(hidden, sizes, tp_group)
+            hidden = _gather_token_rows(hidden, sizes, token_group)
         if self.layers_to_capture:
             return hidden, aux_hidden_states
         return hidden
@@ -1603,10 +1724,13 @@ class ErgoForCausalLM(nn.Module):
         super().__init__()
         self.config = config
         self.model = ErgoModel(config, add_prefix("model", prefix))
+        from sglang.srt.runtime_context import get_parallel
+
         self.lm_head = ParallelLMHead(
             config.vocab_size,
             config.hidden_size,
             prefix=add_prefix("lm_head", prefix),
+            use_attn_tp_group=get_parallel().enable_dp_lm_head,
         )
         self.logits_processor = LogitsProcessor(config)
         self.capture_aux_hidden_states = False
@@ -1629,28 +1753,42 @@ class ErgoForCausalLM(nn.Module):
         """Prepare the shared DeepEP low-latency capacity outside graphs."""
         if forward_batch is None:
             return
-        mode = forward_batch.forward_mode
+        mode = (
+            getattr(forward_batch, "moe_global_forward_mode", None)
+            or forward_batch.forward_mode
+        )
+        from sglang.srt.runtime_context import get_parallel
+
+        parallel = get_parallel()
+        if parallel.attn_dp_size > 1:
+            token_world = int(parallel.attn_tp_size)
+        else:
+            token_world = int(parallel.moe_ep_size)
+        local_tokens = (
+            forward_batch.input_ids.shape[0]
+            if forward_batch.input_ids is not None
+            else forward_batch.positions.shape[0]
+        )
+        global_tokens = _global_token_count(forward_batch, local_tokens)
         if mode.is_target_verify():
             if os.environ.get("SGLANG_ERGO_TARGET_VERIFY_DECODE", "0") != "1":
                 capacity = int(
                     os.environ.get("SGLANG_ERGO_DEEPEP_PREFILL_MAX_TOKENS", "128")
                 )
             else:
-                total_tokens = (
-                    forward_batch.input_ids.shape[0]
-                    if forward_batch.input_ids is not None
-                    else forward_batch.positions.shape[0]
-                )
-                from sglang.srt.runtime_context import get_parallel
-
                 from sglang.srt.models.ergo_deepep import (
                     verify_low_latency_capacity,
                 )
 
-                world = int(get_parallel().moe_ep_size)
-                capacity = verify_low_latency_capacity(total_tokens, world)
+                capacity = verify_low_latency_capacity(
+                    global_tokens, token_world
+                )
         elif mode.is_decode():
-            capacity = 1
+            capacity = (
+                max(1, (global_tokens + token_world - 1) // token_world)
+                if parallel.attn_dp_size > 1
+                else 1
+            )
         else:
             return
         if not hasattr(self, "_dispatch_num_experts"):

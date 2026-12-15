@@ -791,6 +791,7 @@ class BaseRunner(ABC):
                 buffers.num_token_non_padded if enable_num_token_non_padded() else None
             ),
             global_forward_mode=capture_forward_mode,
+            moe_global_forward_mode=capture_forward_mode,
             lora_ids=lora_ids,
             rids_int=rids_int,
             bootstrap_room_ids_int=bootstrap_room_ids_int,

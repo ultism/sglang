@@ -1907,6 +1907,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     num_tokens
                 ),
                 global_forward_mode=ForwardMode.EXTEND,
+                moe_global_forward_mode=ForwardMode.EXTEND,
                 # All-None ids are safe: kernels no-op at rank 0 and replay
                 # refreshes the static batch info with live values.
                 lora_ids=([None] * bs if self._capture_lora else None),
@@ -2370,6 +2371,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 static_num_tokens
             ),
             global_forward_mode=pcg_global_forward_mode,
+            moe_global_forward_mode=ForwardMode.EXTEND,
             lora_ids=forward_batch.lora_ids,
             rids=forward_batch.rids,
             sampling_info=forward_batch.sampling_info,

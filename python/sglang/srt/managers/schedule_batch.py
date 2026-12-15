@@ -648,6 +648,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # === Config / flags crossing to ForwardBatch (by-value) ===
     forward_mode: ForwardMode = None
     global_forward_mode: Optional[ForwardMode] = None
+    # Always-populated DP-wide mode for MoE A2A dispatch.  Kept separate from
+    # the TBO-only global_forward_mode so non-TBO models can still align their
+    # EP collectives across mixed prefill/decode DP cohorts.
+    moe_global_forward_mode: Optional[ForwardMode] = None
 
     # Full-DP metadata from the existing scheduler gather.
     dp_spec_prefill_coordination_metadata: Optional[tuple] = None

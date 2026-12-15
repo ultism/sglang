@@ -1033,3 +1033,134 @@ combine/AllReduce 的波动属于跨 rank 等待，未观察到随 capacity 缩�
 
 因此第二优先级保留 capacity 自适应；combine 仍需在线负载均衡或
 更底层的通信聚合，不能靠调 capacity 或简单副本轮转解决。
+
+### 四机 TP32 / EP32 / Attn-DP4 设计（2026-12-14）
+
+32 卡拓扑定为 **TP32 / EP32 / Attn-DP4**：136/137/138/139 各 8 卡，
+每个 attention-DP 组正好落在单机 8 卡内，attention TP 从跨两机的 16
+降到节点内 8；MoE 仍跨四机做 EP32。EPLB map 从 272 槽改为 288 槽
+（每 rank 9 个本地专家）。256 槽无冗余版本作为对照保留；272 不能被
+32 整除，不能直接沿用。
+
+DP 下不能继续按全 TP 组切 token，否则会把四个 DP 组的请求混在一起：
+
+- attention、residual、dense FFN 只在本 DP 组的 `attn_tp_group` 内做
+  all-gather / reduce-scatter；
+- prefill 的 token-sharded 数据流也限制在 `attn_tp_group`，DeepEP
+  dispatch 跨 EP32 路由到专家，combine 回到源 rank，即回到原 DP 组；
+- decode 的 low-latency dispatch 同样只在 `attn_tp_group` 内分片，
+  combine 后只在该组 all-gather，不做跨 DP 的 all-gather；
+- 空闲 DP 组仍参与 EP collective，用 `-1` padding 路由，避免其他
+  rank 等待；LP 求解器的空 rank 路径也保留。
+
+DP 组之间可能一组在 prefill、另一组在 decode 或 idle。MoE A2A
+collective 跨 EP32，若按本地 `forward_mode` 选 DeepEP 模式或决定是否
+调用 LP 求解器，会直接死锁。因此 scheduler 的 MLP sync all-gather
+新增始终有效的 `moe_global_forward_mode`（不改 TBO-only 的
+`global_forward_mode`）：混合 prefill/decode 时统一为 EXTEND，decode/idle
+rank 也进入 prefill dispatcher；prefill 的 LL dispatch/combine 次数、
+`max_tokens_per_rank` 和 LP solver 调用都按 DP-wide 最大 token 数对齐。
+decode/idle rank 的完整本地 batch 在 `attn_tp_group` 内分片送入 EP，
+combine 后只 gather 本 DP 的真实 token，避免按 prefill 容量做大 all-gather。
+
+**shared expert 采用纯 SP**：每卡保留完整 shared 权重，只计算本地
+token 分片。这里的 SP 与 vLLM Kimi-K3 的默认 SP 语义一致；
+`VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT=1` 才是进一步切分 shared 权重
+（对应本实现的 `--shared-experts-tp-size > 1`），不是纯 SP。
+
+纯 SP 的显存账可以成立：shared TP4 → 纯 SP 增加约 12.7 GB/卡；
+EP16 → EP32、本地专家 17 → 9 个减少约 17 GB/卡，净减少约 4 GB/卡。
+decode 新增 `SGLANG_ERGO_DECODE_SHARED_SP=1`：本地 token 分片计算
+shared expert，最后只在 attention-TP 组内 all-gather 恢复 residual
+布局；TP1 时没有 shared TP all-reduce。`SGLANG_ERGO_DECODE_SHARED_SP=0`
+保留旧路径供 A/B。
+
+EPLB map 由 `tools/ergo/build_eplb_map.py` 从历史路由计数生成，输出
+只保留 `physical_to_logical_map`（`init_expert_location` 会把其他
+顶层 key 当成 kwargs）。第 0 层 dense 占位行必须保留，保证 MoE
+layer N 读取 map 第 N 行。DSpark DP 的 A2A 白名单新增 Ergo 的
+`deepep`。
+
+DP 下 `--max-running-requests` 是全局值，req pool 再按 DP 切分。若每
+DP 的请求槽位数小于 attention-TP 对齐宽度，decode graph 的
+`capture_bs` 会被过滤为空。32 卡配置使用
+`--max-running-requests 32`，即每 DP 8 个请求，和 attn-tp 8 对齐；
+同时把 `SGLANG_ERGO_DEEPEP_DECODE_MAX_TOKENS` 和
+`SGLANG_ERGO_DECODE_STATIC_LP_BYPASS_TOKENS` 提到 32，避免较大
+batch 落回 all-reduce EP。
+
+四机 bring-up、logits/接受率对拍、800K 与冷/热性能结果待补。
+
+### 四机 DP4 正确性修复与当前基线（2026-12-15）
+
+本轮定位并修复了两个独立的 DP4 正确性问题：
+
+1. **MUSA group all-reduce 的非确定性。** `VocabParallelEmbedding`、
+   `RowParallelLinear(use_dp_attention_reduce=True)` 以及 token
+   all-gather/reduce-scatter 不能走默认的 `attn_tp_group.all_reduce` /
+   `all_gather`。同一请求重复执行时 embedding 输出会变，继而污染所有
+   后续层。Ergo 现在显式使用 direct c10d：
+   - `VocabParallelEmbedding(..., direct_all_reduce=True)`；
+   - `RowParallelLinear(..., direct_all_reduce=True)`（attention `wo`、
+     dense `down`）；
+   - token gather/scatter 与 DeepEP combine 后的 gather 也统一用
+     `torch.distributed.all_gather_into_tensor` /
+     `reduce_scatter_tensor`，非整除分片回退到 direct all-reduce。
+
+2. **TopK 的 per-rank padding mask 错杀真实 token。**
+   `num_token_non_padded` 是按 attn-TP rank 切分后的局部宽度，而 Ergo
+   是在每个 rank 上先对完整 DP-local batch 做 router，再切 token 做 A2A。
+   直接沿用该 mask 会让 rank1 及之后的真实 token 全部变成 `-1`，只有
+   row0 正确；多请求 decode 时表现为“第一个请求正常，其余请求输出
+   换行/分叉”，LP 路径也会在 `solve_ipm` 处挂死。现在 Ergo 的所有
+   `topk_router` 调用都显式传 `_topk_all_rows(hidden_states)`，禁用按
+   rank 切片的掩码；真正的 scheduler padding 由 DeepEP dispatch 前的
+   `real_tokens` 逻辑置零并补 dummy route。
+
+修复后，四机 TP32 / EP32 / Attn-DP4、288 槽 EPLB、LP prefill dispatch
+已通过以下验收（radix 开启，eager，无调试环境变量）：
+
+- 连续两个相同单请求输出一致，均为 ` Paris.\\nThe`；
+- 同 DP 4 并发、8 并发相同 prompt 输出完全一致；
+- `dp32_pin_dp.py spread` 四个 DP 组输出一致；
+- `dp32_smoke.py` 的 single-a/single-b 一致性及 4 路混合 prompt 通过；
+- LP 路径不再挂死，`--ep-dispatch-algorithm lp` 可用于 prefill；
+  decode 仍按设计走 static LP bypass，避免逐 token 求解。
+
+当前最终启动配置使用 `--ep-dispatch-algorithm lp`、
+`SGLANG_ERGO_DECODE_SHARED_SP=1`、纯 SP shared expert、
+`SGLANG_ERGO_W4A8_PACKED_COMPACT=0`（非 compact 对照）以及
+`SGLANG_ERGO_DEEPEP_PREFILL_MAX_TOKENS=1`。DSpark、800K、冷/热性能
+矩阵和 GPUStack 纳管仍待补。
+
+### 四机 DSpark 与 logits 对拍（2026-12-15）
+
+DSpark 配置：TP32 / EP32 / Attn-DP4、288 槽 EPLB、LP prefill、
+target FP8 KV、draft BF16 KV、`--context-length 800000`、
+`--mem-fraction-static 0.90`、shared expert 纯 SP、target verify
+走 decode low-latency。短请求与 64-token 生成结果：
+
+| 用例 | prompt / completion | 墙钟 | 接受率 / 接受长度 |
+| --- | --- | --- | --- |
+| short | 5 / 64 | 36.90 s | 21.7% / 2.78 |
+| real-2065 | 2065 / 64 | 161.34 s | 85.9% / 8.0 |
+| random-1024 | 1024 / 64 | 76.82 s | 14.2% / 2.13 |
+| count | 38 / 64 | 27.35 s | 93.8% / 8.0 |
+| repeat | 81 / 64 | 6.71 s | 89.1% / 8.0 |
+| code | 38 / 64 | 11.22 s | 19.0% / 2.56 |
+
+同一批 input IDs 的非投机 / DSpark logits 对拍（greedy、top-5）如下。
+只比较实际生成 token 的公共前缀；random-1024 的首 token 就分叉，
+这是投机轨迹差异，不是 target verify 的数值错误。
+
+| 用例 | 公共前缀 | 平均/最大 abs Δ | top-5 重合 | top-1 一致 |
+| --- | --- | --- | --- | --- |
+| short | 10 | 0.0333 / 0.0801 | 92.0% | 100% |
+| real-2065 | **64，完全一致** | 0.0118 / 0.1806 | 84.4% | 100% |
+| count | **64，完全一致** | 0.0022 / 0.0178 | 93.8% | 100% |
+| repeat | **64，完全一致** | 0.0017 / 0.0470 | 85.3% | 100% |
+| code | 16 | 0.0238 / 0.2094 | 95.0% | 100% |
+
+复现文件在远端 `/tmp/opencode/dspark32_capture.json`、
+`baseline32_capture.json`、`dspark32_compare.json`。720K 冷请求
+长上下文验收进行中。

@@ -66,6 +66,30 @@ MLP_SYNC_CARRIES_DRAIN_STATE = True
 DRAIN_STATE_NO_LISTENER = 8
 
 
+def _compute_moe_global_forward_mode(tp0_info_cpu: torch.Tensor) -> ForwardMode:
+    """Rank-consistent MoE dispatch mode for the whole DP cohort.
+
+    Unlike TBO's ``global_forward_mode``, this is always populated.  MoE A2A
+    collectives span EP ranks, so a decode rank sharing a cohort with a
+    prefill rank must enter the prefill dispatcher too.  Mixed
+    extend/decode cohorts therefore resolve to EXTEND; an all-idle cohort
+    resolves to IDLE.
+    """
+    modes = [
+        ForwardMode(int(value))
+        for value in tp0_info_cpu[:, 5].tolist()
+        if int(value)
+        not in (ForwardMode.IDLE.value, ForwardMode.PREBUILT.value)
+    ]
+    if not modes:
+        return ForwardMode.IDLE
+    if all(mode == modes[0] for mode in modes):
+        return modes[0]
+    if any(mode.is_extend() for mode in modes):
+        return ForwardMode.EXTEND
+    return ForwardMode.DECODE
+
+
 def exchange_sync_rows(
     global_flat: torch.Tensor,
     local_row: torch.Tensor,
@@ -193,6 +217,8 @@ class MLPSyncBatchInfo:
     global_attention_pairs: list[int] = None
     tbo_split_seq_index: torch.Tensor = None
     global_forward_mode: int = None
+    # Always-populated DP-wide mode for MoE dispatch (independent of TBO).
+    moe_global_forward_mode: Optional[ForwardMode] = None
     dp_cooperation_info: Optional[DPCooperationInfo] = None
 
     def _get_local_tensor(self, device, dtype=torch.int64) -> torch.Tensor:
@@ -395,6 +421,7 @@ def _update_gather_batch(
             mlp_sync_info.global_num_tokens_for_logprob,
             info[:, 3],
         )
+    batch.moe_global_forward_mode = mlp_sync_info.moe_global_forward_mode
     if not skip_global_metadata:
         batch.is_extend_in_batch = mlp_sync_info.is_extend_in_batch
         batch.tbo_split_seq_index = mlp_sync_info.tbo_split_seq_index
@@ -838,6 +865,9 @@ def prepare_mlp_sync_batch_raw(
             tbo_preparer.compute_output(
                 mlp_sync_info.tp0_info_cpu[:, 4:6],
             )
+        )
+        mlp_sync_info.moe_global_forward_mode = (
+            _compute_moe_global_forward_mode(mlp_sync_info.tp0_info_cpu)
         )
     # Decide whether to emit idle batch
     if skip_all_gather:

@@ -25,7 +25,7 @@ NUM_RANKS = 16
 SLOTS_PER_RANK = 17
 
 
-def balance(logical_load, old_order):
+def balance(logical_load, old_order, num_ranks, slots_per_rank):
     """Greedily assign physical slots to the least-loaded ranks.
 
     The multiset of logical experts (including redundant copies) is preserved.
@@ -35,10 +35,10 @@ def balance(logical_load, old_order):
     for expert in old_order:
         replica_counts[expert] = replica_counts.get(expert, 0) + 1
 
-    loads = [0.0] * NUM_RANKS
-    slots = [[] for _ in range(NUM_RANKS)]
+    loads = [0.0] * num_ranks
+    slots = [[] for _ in range(num_ranks)]
     used_by_expert = {expert: set() for expert in replica_counts}
-    heap = [(0.0, rank) for rank in range(NUM_RANKS)]
+    heap = [(0.0, rank) for rank in range(num_ranks)]
     heapq.heapify(heap)
 
     for expert in sorted(replica_counts, key=lambda e: (-logical_load[e], e)):
@@ -47,7 +47,7 @@ def balance(logical_load, old_order):
             chosen = None
             while heap:
                 load, rank = heapq.heappop(heap)
-                if len(slots[rank]) >= SLOTS_PER_RANK:
+                if len(slots[rank]) >= slots_per_rank:
                     continue
                 if rank in used_by_expert[expert]:
                     skipped.append((load, rank))
@@ -80,6 +80,8 @@ def main():
         default="tiles",
         help="Balance raw token counts or padded M16 tile counts.",
     )
+    parser.add_argument("--num-ranks", type=int, default=NUM_RANKS)
+    parser.add_argument("--slots-per-rank", type=int, default=SLOTS_PER_RANK)
     args = parser.parse_args()
 
     old_map = json.loads(Path(args.old_map).read_text())[
@@ -98,17 +100,19 @@ def main():
         else:
             load = counts
 
-        old_loads = [0.0] * NUM_RANKS
-        for rank in range(NUM_RANKS):
+        old_loads = [0.0] * args.num_ranks
+        for rank in range(args.num_ranks):
             for expert in old_order[
-                rank * SLOTS_PER_RANK : (rank + 1) * SLOTS_PER_RANK
+                rank * args.slots_per_rank : (rank + 1) * args.slots_per_rank
             ]:
                 old_loads[rank] += load[expert]
-        order, new_loads = balance(load, old_order)
+        order, new_loads = balance(
+            load, old_order, args.num_ranks, args.slots_per_rank
+        )
         old_max = max(old_loads)
         new_max = max(new_loads)
-        old_mean = sum(old_loads) / NUM_RANKS
-        new_mean = sum(new_loads) / NUM_RANKS
+        old_mean = sum(old_loads) / args.num_ranks
+        new_mean = sum(new_loads) / args.num_ranks
         print(
             f"layer {layer_id:2d} "
             f"old_max/mean={old_max / old_mean:.3f} "

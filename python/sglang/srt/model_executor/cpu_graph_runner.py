@@ -1498,6 +1498,7 @@ class CPUGraphRunner:
                 self.num_token_non_padded if enable_num_token_non_padded() else None
             ),
             global_forward_mode=self.capture_forward_mode,
+            moe_global_forward_mode=self.capture_forward_mode,
         )
         self.model_runner.runner_ids.bind_runner_slots(forward_batch)
         # Wrap all forward calls with capture_with_skip_cross_attention so that
@@ -1689,6 +1690,7 @@ class CPUGraphRunner:
                 setattr(dynamic_forward_batch, name, None)
         dynamic_forward_batch.forward_mode = self.capture_forward_mode
         dynamic_forward_batch.global_forward_mode = self.capture_forward_mode
+        dynamic_forward_batch.moe_global_forward_mode = self.capture_forward_mode
         dynamic_forward_batch.batch_size = forward_batch.batch_size
         dynamic_forward_batch.seq_lens_sum = forward_batch.seq_lens_sum
         dynamic_forward_batch.capture_hidden_mode = forward_batch.capture_hidden_mode
@@ -2024,6 +2026,7 @@ class CPUGraphRunner:
             capture_hidden_mode=self.capture_hidden_mode,
             num_token_non_padded=num_token_non_padded,
             global_forward_mode=ForwardMode.EXTEND,
+            moe_global_forward_mode=ForwardMode.EXTEND,
         )
 
     def _mark_dynamic_request_axis(self, forward_batch: ForwardBatch) -> None:
@@ -2236,6 +2239,7 @@ class CPUGraphRunner:
                 setattr(dynamic_forward_batch, name, None)
         dynamic_forward_batch.forward_mode = ForwardMode.EXTEND
         dynamic_forward_batch.global_forward_mode = ForwardMode.EXTEND
+        dynamic_forward_batch.moe_global_forward_mode = ForwardMode.EXTEND
         dynamic_forward_batch.batch_size = forward_batch.batch_size
         dynamic_forward_batch.seq_lens_sum = forward_batch.seq_lens_sum
         dynamic_forward_batch.capture_hidden_mode = forward_batch.capture_hidden_mode
