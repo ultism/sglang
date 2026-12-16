@@ -1309,7 +1309,7 @@ Attn-DP4、288 槽 EPLB、replicas 1；引擎与 SMG 由 GPUStack 管理，主�
 | 区域 | 时间 | 占 prefill | 说明 |
 | --- | ---: | ---: | --- |
 | `ergo_deepep_dispatch_combine` | 3.732 s | 87.5% | 包含 dispatch、本地专家、combine |
-| ├ DeepEP combine kernel | 1.643 s | 38.5% | 126 次，约 13 ms/次 |
+| ├ DeepEP combine kernel（含 barrier 等待） | 1.643 s | 38.5% | 126 次，约 13 ms/次 |
 | ├ W4A8 grouped GEMM | 1.107 s | 26.0% | 252 次 |
 | ├ MXFP8 quant | 0.408 s | 9.6% | 126 次 |
 | ├ ReLU² + MXFP8 | 0.204 s | 4.8% | 126 次 |
@@ -1317,9 +1317,13 @@ Attn-DP4、288 槽 EPLB、replicas 1；引擎与 SMG 由 GPUStack 管理，主�
 | `ergo_router`（GPU） | 0.327 s | 7.7% | 其中 IPM 0.158 s |
 | `ergo_attention`（GPU） | 0.104 s | 2.4% | 不是瓶颈 |
 
-32 个 EP rank 的 combine 都在 1.49–1.80 s，没有明显单 rank 掉队；W4A8
-在 0.78–1.18 s 间波动。结论是 prefill 主要耗在 **跨四机 EP32 的 DeepEP
-combine 与本地 W4A8/量化**，不是 attention、CPU 调度或 LP 求解。
+32 个 EP rank 的 combine 都在 1.49–1.80 s，W4A8 在 0.78–1.18 s 间波动。
+进一步按层对齐同一 DP 组内 8 个 rank 的 W4A8 与 combine：二者相关系数
+为 **-0.9985**；单独看 W4A8 的跨 rank 变异系数约 46%，单独看 combine
+约 34%，但 `W4A8 + combine` 的变异系数只有约 1%。这说明 combine kernel
+的墙钟大部分是在等慢 rank 完成 W4A8（barrier），不是纯通信时间；
+**根因是 W4A8 计算量及其 padded-tile 级负载不均**，combine 是等待的
+受害者。attention、CPU 调度和 LP 不是主因。
 
 已做 A/B：
 
