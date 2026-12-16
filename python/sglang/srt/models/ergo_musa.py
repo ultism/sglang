@@ -1294,10 +1294,15 @@ class ErgoMoE(nn.Module):
             dispatch_ids = self.experts.dispatch_ids(
                 topk.topk_ids, route_positions
             )
-        if self._load_record_dir and (
+        record_load = (
             forward_batch.forward_mode.is_decode()
             or forward_batch.forward_mode.is_target_verify()
-        ):
+            or (
+                os.environ.get("SGLANG_ERGO_LOAD_RECORD_PREFILL", "0") == "1"
+                and forward_batch.forward_mode.is_prefill()
+            )
+        )
+        if self._load_record_dir and record_load:
             load_ids = topk.topk_ids
             if self.experts.uses_physical_dispatch:
                 load_ids = self.experts.physical_to_logical[
@@ -1308,16 +1313,15 @@ class ErgoMoE(nn.Module):
                 load_ids.reshape(-1), minlength=self.experts.num_experts
             ).to(self._load_counts.dtype)
             self._load_record_steps += 1
-            if (
-                self._load_record_steps % self._load_record_interval == 0
-                and torch.distributed.get_rank() == 0
-            ):
+            if self._load_record_steps % self._load_record_interval == 0:
+                counts = self._load_counts.to(torch.int32)
                 os.makedirs(self._load_record_dir, exist_ok=True)
                 torch.save(
-                    self._load_counts.cpu(),
+                    counts.cpu(),
                     os.path.join(
                         self._load_record_dir,
-                        f"layer{self.layer_id}.pt",
+                        f"layer{self.layer_id}.rank"
+                        f"{torch.distributed.get_rank()}.pt",
                     ),
                 )
         backend = os.environ.get("SGLANG_ERGO_EP_BACKEND", "allreduce").lower()
