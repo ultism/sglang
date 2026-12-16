@@ -1556,6 +1556,18 @@ TME 路径在真实权重、真实四机路由和 DSpark warmup 下均通过；�
 TTFT 是端到端结果，不是 kernel 线性外推。当前仍与 MUBIN 参考上限
 有差距，但 MUBIN 的真实模型 NaN 没有改变，不能作为替换候选。
 
+在 TME 基础上又实现了 **W13 融合 ReLU²+MXFP8 epilogue**，避免 W13
+FP32 输出写回 HBM 再读出量化（提交 `24fc514cfd`）。该 kernel 保持
+K-major packed weight/scale 供给，在 SMEM 中完成 ReLU²、BF16 舍入和
+per-K32 MXFP8 量化；单卡真实权重对拍逐位一致，v2 单 pipeline 版本的
+W13+量化微基准约快 **8%–19%**。它目前是显式 opt-in：
+`SGLANG_ERGO_W4A8_FUSED_W13_PREFILL=1`，默认仍走已验证的 generic TME。
+
+长 prefill/warmup 后 DSpark 8 并发曾在 `fused_kv_norm_rope_write` 触发
+illegal memory access/超时；全旧 generic TME 路径同样复现，关闭 fused
+KV bundle cache 也无效，因此不是 W13 融合引入的回归。该问题尚未定位，
+在修复前不把 W13 融合路径用于生产。
+
 ### BF16 自量化 FP8 与 DeepEP+MATE 组合（2026-12-16）
 
 官方 `Amazon-FMR/Ergo-mxfp8` 的权重是 FP8 E4M3 `[E,N,K]`，scale 为
@@ -1566,10 +1578,35 @@ K128 也不是无损转换，激活的量化语义也不能沿用。因此停止
 `yidiya-cpu-135` 上进行，目标为共享目录 `/mnt/share/models/Ergo-bf16`，
 不占用 GPU 机器下载带宽。
 
-自量化的目标契约是：**权重 FP8 `[E,N,K]` + FP32 scale `[E,N/128,K/128]`，
-激活动态 per-row K128 FP8**。先对 layer 1 的 9 个专家做真实权重转换、
-精度对拍和 MATE 调用，再决定全量转换与加载接入；官方 MXFP4/TME 仍是当前
-唯一已验证的生产路径。
+自量化的目标契约是：**权重 FP8 `[E,N,K]` + FP32 scale `[E,N/128,K/128]`
+（128×128 block scale），激活动态 per-row K128 FP8**。BF16 原始专家
+张量布局是 `[E,K,N]`（`up_proj [256,8192,4096]`、`down_proj
+[256,4096,8192]`），转换时必须先转置成 `[E,N,K]`，不能直接按原形状量化。
+先对 layer 1 的 9 个专家做真实权重转换、精度对拍和 MATE 调用，再决定
+全量转换与加载接入；官方 MXFP4/TME 仍是当前唯一已验证的生产路径。
+
+layer 1 样本已用 Xet 按字节范围取出（9 个专家、BF16 原始布局），完成
+转换和 MATE 调用。权重本身相对 BF16 的 Frobenius L2 误差约 **2.65%**；
+与官方 MXFP8 K32 样本互相比对也在同一量级，说明转置和 K128 量化链路
+没有走错布局。用随机正态激活、每 expert 128 行做链路验证：
+
+| 指标 | W13 `up_proj` | W2 `down_proj` |
+| --- | ---: | ---: |
+| FP8 权重相对 BF16 的 L2 误差 | 2.650% | 2.641% |
+| FP8 路径输出相对 BF16 路径 | 3.695% | 2.780% |
+| MATE 输出相对手工反量化 matmul | 0.303% | 0.180% |
+
+MATE `masked_moe_gemm_8bit` 单次 W13/W2 分别约 **0.239/0.238 ms**；
+包含两次动态量化、W13、ReLU²、W2 的本地链路中位数约 **0.903 ms**
+（9 专家 × 128 行，未含量化以外的路由、RMSNorm 和 DeepEP）。这些数字
+只说明真实权重下链路可运行、GEMM 与手工反量化基本一致；**随机激活的
+输出相对误差不是端到端精度验收**，全量转换前仍需真实激活分布和模型
+输出评估。
+
+产物在共享目录 `/mnt/share/models/ergo-fp8-sample/`：
+`layer1-experts0-8-bf16.safetensors`（原始布局样本）、
+`layer1-experts0-8-fp8-k128.safetensors`（FP8 权重与 block scale）及
+对应 JSON 报告。
 
 **MATE 组合的边界**：
 
