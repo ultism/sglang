@@ -1555,3 +1555,55 @@ TME 与旧 pair-M 输出逐位一致）：
 TME 路径在真实权重、真实四机路由和 DSpark warmup 下均通过；上述
 TTFT 是端到端结果，不是 kernel 线性外推。当前仍与 MUBIN 参考上限
 有差距，但 MUBIN 的真实模型 NaN 没有改变，不能作为替换候选。
+
+### BF16 自量化 FP8 与 DeepEP+MATE 组合（2026-12-16）
+
+官方 `Amazon-FMR/Ergo-mxfp8` 的权重是 FP8 E4M3 `[E,N,K]`，scale 为
+U8 `[E,N,K/32]`，属于 per-K32 量化；MATE 当前高速 8-bit MoE GEMM 要求
+`(m,n,k)=(1,128,128)` 的 scale 粒度，不能直接消费。把 K32 scale 合并成
+K128 也不是无损转换，激活的量化语义也不能沿用。因此停止 MXFP8 下载，
+改由 `Amazon-FMR/Ergo-bf16` 自行量化；BF16 下载在 CPU 算力机
+`yidiya-cpu-135` 上进行，目标为共享目录 `/mnt/share/models/Ergo-bf16`，
+不占用 GPU 机器下载带宽。
+
+自量化的目标契约是：**权重 FP8 `[E,N,K]` + FP32 scale `[E,N/128,K/128]`，
+激活动态 per-row K128 FP8**。先对 layer 1 的 9 个专家做真实权重转换、
+精度对拍和 MATE 调用，再决定全量转换与加载接入；官方 MXFP4/TME 仍是当前
+唯一已验证的生产路径。
+
+**MATE 组合的边界**：
+
+- `MegaMoESymmBuffer` 断言通信组大小不超过 8，并依赖 MUSA IPC，因此
+  MegaMoE 只能做同机 EP≤8；跨机组合改用 DeepEP + MATE 本地 MoE GEMM。
+- MegaMoE 的 L1 固定为 `[E,2I,H]`，激活仅支持 SwiGLU/SiTU，不能直接表达
+  Ergo 非门控 ReLU² 的 `H → I` W13。此前同机 EP8 数据只能作为通用
+  SwiGLU 形状的性能参考，不是可替换实现。
+- DeepEP low-latency dispatch 的 `use_fp8=True` 输出为 per-K128 FP8 和
+  FP32 scale，正好能接到 MATE 的 `(1,128,128)` 路径；跨机 EP16/EP32 均已
+  跑通。
+
+四机 EP32、288 槽（每 rank 9 个本地专家）实测如下。形状为
+`H=8192、I=4096、topk=8`、非门控 ReLU²；计时取 32 rank 的最大 MUSA
+Event 时间，3 次样本的中位数。计时范围包含 low-latency dispatch、W13、
+ReLU²+K128 量化、W2 和 low-latency combine，不含 attention、shared
+expert、router 和 RMSNorm；使用均匀随机路由，只验证组合可运行和性能，
+**不是真实模型精度或端到端加速结论**。
+
+| 每 rank token 数 | `ragged_m_moe_gemm_8bit` p50 | `masked_moe_gemm_8bit` p50 |
+| ---: | ---: | ---: |
+| 1 | **1.552 ms** | 6.976 ms |
+| 8 | **2.464 ms** | 7.070 ms |
+| 128 | **14.771 ms** | 15.149 ms |
+| 256 | **27.786 ms** | 28.717 ms |
+| 2048 | **221.425 ms** | 222.828 ms |
+
+小 token decode 下 `ragged_m` 明显更快；到 2048 token/rank 时两者基本
+打平。2048 用例首次运行曾在测试脚本的整槽位 FP32 激活临时张量上 OOM，
+改为按 expert 分块量化后通过，不是 MATE GEMM 本身的容量结论。
+
+同机 EP8 `fp8_fp8_mega_moe` 的通用 SwiGLU 形状也完成了冒烟和计时：
+128/256/2048/8192 token 分别约 **3.795/3.696/9.907/33.684 ms**，输出
+有限；但它既不能跨机，也不能直接表达 Ergo 的非门控 W13，因此只保留为
+性能上限参考。跨机可落地组合目前是 **DeepEP + MATE 本地 FP8 MoE GEMM**，
+下一步必须补齐真实 BF16→FP8 权重、真实激活分布下的数值对拍，再评估
+端到端收益。
