@@ -50,7 +50,12 @@ __global__ __launch_bounds__(128) void w4a8_grouped_m16_pair_m_kernel(
   const int tile_m1 = tile_m0 + M;
   const int tile_n = task.n_tile * N;
   const int rows = expert_rows[expert];
-  const int valid_rows0 = min(M, rows - tile_m0);
+  // counts_pairs rounds up to a full M32 pair, so a valid pair task can
+  // start past the expert's real rows (e.g. counts=1 creates a second M16
+  // tile at row 32).  Clamp before using the value in unsigned loop bounds
+  // and predicates; a negative row count would otherwise wrap to a huge
+  // unsigned bound and write/read out of bounds.
+  const int valid_rows0 = max(0, min(M, rows - tile_m0));
   const int valid_rows1 = tile_m1 < rows ? min(M, rows - tile_m1) : 0;
   const bool has_second = valid_rows1 > 0;  // Uniform for every thread in a CTA.
   const int input_row_base0 = input_row_offsets[expert] + tile_m0;
