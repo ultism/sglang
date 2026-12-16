@@ -180,10 +180,10 @@ def _w4a8_expert_forward_chunk(
     # Keep the large DeepEP receive buffer in BF16. Only the bounded
     # per-chunk workspace needs FP32.
     max_padded = tokens * topk + num_local_experts * (TILE_M - 1)
+    # TME is the production prefill path.  It is both faster than the
+    # legacy M16/pair-M kernels and avoids their cold-expert tail hazards.
     use_tme = (
-        not pre_scattered
-        and tokens > 128
-        and os.environ.get("SGLANG_ERGO_W4A8_PREFILL_TME", "1") == "1"
+        tokens > 128
         and intermediate % 128 == 0
         and hidden % 128 == 0
     )
@@ -643,7 +643,6 @@ def w4a8_packed_expert_forward(
     )
     use_tme = (
         not use_ksplit
-        and os.environ.get("SGLANG_ERGO_W4A8_PREFILL_TME", "1") == "1"
         and intermediate % 128 == 0
         and hidden % 128 == 0
     )
