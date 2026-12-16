@@ -32,6 +32,7 @@ from sglang.kernels.ergo_musa_ops import (
     scatter_rows,
     w4a8_grouped_m16_n64,
     w4a8_grouped_m16_dual_n64_tme,
+    w4a8_grouped_m16_dual_n64_tme_w13,
     w4a8_grouped_m16_n64_relu2_mxfp8,
     w4a8_grouped_m16_n64_ksplit,
     w4a8_grouped_m16_pair_m,
@@ -167,6 +168,7 @@ def _w4a8_expert_forward_chunk(
     ksplit_w2: int | None = None,
     pre_scattered: bool = False,
     force_pair_m: bool | None = None,
+    use_fused_w13: bool = False,
 ) -> torch.Tensor:
     """Routed-expert W4A8 forward for one MoE layer.
 
@@ -270,40 +272,6 @@ def _w4a8_expert_forward_chunk(
             up_padded, q0, s0, total_padded, max_padded, hidden
         )
 
-    w13_out = torch.zeros(
-        max_padded, intermediate, dtype=torch.float32,
-        device=hidden_states.device,
-    )
-    if use_tme:
-        w4a8_grouped_m16_dual_n64_tme(
-            q0, s0, up_proj, up_scale, counts, output_offsets, output_offsets,
-            w13_tme_tasks, w13_out, intermediate, hidden,
-        )
-    elif use_pair_m:
-        w4a8_grouped_m16_pair_m(
-            q0, s0, up_proj, up_scale, counts, output_offsets, output_offsets,
-            w13_tasks, w13_out, intermediate, hidden,
-        )
-    elif use_ksplit:
-        w13_partial = torch.empty(
-            w13_split * max_padded * intermediate,
-            dtype=torch.float32,
-            device=hidden_states.device,
-        )
-        w4a8_grouped_m16_n64_ksplit(
-            q0, s0, up_proj, up_scale, counts, output_offsets,
-            output_offsets, w13_tasks, w13_partial, w13_out,
-            intermediate, hidden, w13_split, max_padded, False,
-        )
-    else:
-        w4a8_grouped_m16_n64(
-            q0, s0, up_proj, up_scale, counts, output_offsets, output_offsets,
-            w13_tasks, w13_out, intermediate, hidden,
-        )
-
-    # Between W13 and W2: non-gated ReLU^2 + per-K32 MXFP8 quantization.
-    # The activated BF16 values are only needed to build q1/s1, so avoid the
-    # diagnostic FP32 write entirely.
     q1 = torch.empty(
         max_padded, intermediate, dtype=torch.uint8,
         device=hidden_states.device,
@@ -312,9 +280,58 @@ def _w4a8_expert_forward_chunk(
         max_padded, intermediate // 32, dtype=torch.float32,
         device=hidden_states.device,
     )
-    relu2_mxfp8_dynamic_noact(
-        w13_out, q1, s1, total_padded, max_padded, intermediate
-    )
+    if use_tme:
+        if use_fused_w13:
+            # The W13 TME kernel consumes the K-major packed weights and writes
+            # ReLU^2+MXFP8 directly, with no FP32 W13 round trip through HBM.
+            w4a8_grouped_m16_dual_n64_tme_w13(
+                q0, s0, up_proj, up_scale, counts, output_offsets,
+                output_offsets, w13_tme_tasks, q1, s1, intermediate, hidden,
+            )
+        else:
+            w13_out = torch.zeros(
+                max_padded, intermediate, dtype=torch.float32,
+                device=hidden_states.device,
+            )
+            w4a8_grouped_m16_dual_n64_tme(
+                q0, s0, up_proj, up_scale, counts, output_offsets,
+                output_offsets, w13_tme_tasks, w13_out, intermediate, hidden,
+            )
+            relu2_mxfp8_dynamic_noact(
+                w13_out, q1, s1, total_padded, max_padded, intermediate
+            )
+    else:
+        w13_out = torch.zeros(
+            max_padded, intermediate, dtype=torch.float32,
+            device=hidden_states.device,
+        )
+        if use_pair_m:
+            w4a8_grouped_m16_pair_m(
+                q0, s0, up_proj, up_scale, counts, output_offsets,
+                output_offsets, w13_tasks, w13_out, intermediate, hidden,
+            )
+        elif use_ksplit:
+            w13_partial = torch.empty(
+                w13_split * max_padded * intermediate,
+                dtype=torch.float32,
+                device=hidden_states.device,
+            )
+            w4a8_grouped_m16_n64_ksplit(
+                q0, s0, up_proj, up_scale, counts, output_offsets,
+                output_offsets, w13_tasks, w13_partial, w13_out,
+                intermediate, hidden, w13_split, max_padded, False,
+            )
+        else:
+            w4a8_grouped_m16_n64(
+                q0, s0, up_proj, up_scale, counts, output_offsets,
+                output_offsets, w13_tasks, w13_out, intermediate, hidden,
+            )
+        # Between W13 and W2: non-gated ReLU^2 + per-K32 MXFP8 quantization.
+        # The activated BF16 values are only needed to build q1/s1, so avoid the
+        # diagnostic FP32 write entirely.
+        relu2_mxfp8_dynamic_noact(
+            w13_out, q1, s1, total_padded, max_padded, intermediate
+        )
 
     w2_out = torch.zeros(
         max_padded, hidden, dtype=torch.float32,
@@ -393,6 +410,7 @@ def w4a8_expert_forward(
     ksplit_w13: int | None = None,
     ksplit_w2: int | None = None,
     force_pair_m: bool | None = None,
+    use_fused_w13: bool = False,
 ) -> torch.Tensor:
     """Routed-expert W4A8 forward, chunked to bound prefill workspace.
 
@@ -414,6 +432,7 @@ def w4a8_expert_forward(
             down_proj, down_scale, expert_norm_scale, eps=eps, layout=layout,
             force_ksplit=force_ksplit, ksplit_w13=ksplit_w13,
             ksplit_w2=ksplit_w2, force_pair_m=force_pair_m,
+            use_fused_w13=use_fused_w13,
         )
         return output.to(output_dtype)
     if layout is not None:
@@ -439,6 +458,7 @@ def w4a8_expert_forward(
                 ksplit_w13=ksplit_w13,
                 ksplit_w2=ksplit_w2,
                 force_pair_m=force_pair_m,
+                use_fused_w13=use_fused_w13,
             ).to(output_dtype)
         )
     return output
@@ -458,6 +478,7 @@ def w4a8_packed_expert_forward_compact(
     ksplit_w13: int | None = None,
     ksplit_w2: int | None = None,
     force_pair_m: bool | None = None,
+    use_fused_w13: bool = False,
 ) -> torch.Tensor:
     """Evaluate packed expert slots with graph-safe route compaction.
 
@@ -547,6 +568,7 @@ def w4a8_packed_expert_forward_compact(
         "output_offsets": dst_offsets,
         "total_padded": total_padded,
         "tasks": tuple(tasks),
+        "max_m_tiles": max_m_tiles,
     }
     compact_weights = torch.ones(
         capacity, 1, dtype=torch.float32, device=device
@@ -567,6 +589,7 @@ def w4a8_packed_expert_forward_compact(
         force_ksplit=force_ksplit,
         ksplit_w13=ksplit_w13,
         ksplit_w2=ksplit_w2,
+        use_fused_w13=use_fused_w13,
     ).to(torch.bfloat16)
     packed_out = torch.zeros_like(packed_hidden)
     scatter_packed_compact(
@@ -594,6 +617,7 @@ def w4a8_packed_expert_forward(
     force_ksplit: bool | None = None,
     ksplit_w13: int | None = None,
     ksplit_w2: int | None = None,
+    use_fused_w13: bool = False,
 ) -> torch.Tensor:
     """Evaluate packed low-latency DeepEP expert slots.
 
@@ -702,16 +726,22 @@ def w4a8_packed_expert_forward(
             q1, s1, counts, max_rows, intermediate, w13_split,
         )
     elif use_tme:
-        w13_out = torch.empty(
-            rows, intermediate, dtype=torch.float32, device=device
-        )
-        w4a8_grouped_m16_dual_n64_tme(
-            q0, s0, up_proj, up_scale, task_counts, offsets, offsets,
-            w13_tme_tasks, w13_out, intermediate, hidden,
-        )
-        relu2_mxfp8_packed_noact(
-            w13_out, q1, s1, counts, max_rows, intermediate
-        )
+        if use_fused_w13:
+            w4a8_grouped_m16_dual_n64_tme_w13(
+                q0, s0, up_proj, up_scale, task_counts, offsets, offsets,
+                w13_tme_tasks, q1, s1, intermediate, hidden,
+            )
+        else:
+            w13_out = torch.empty(
+                rows, intermediate, dtype=torch.float32, device=device
+            )
+            w4a8_grouped_m16_dual_n64_tme(
+                q0, s0, up_proj, up_scale, task_counts, offsets, offsets,
+                w13_tme_tasks, w13_out, intermediate, hidden,
+            )
+            relu2_mxfp8_packed_noact(
+                w13_out, q1, s1, counts, max_rows, intermediate
+            )
     else:
         if os.environ.get("SGLANG_ERGO_W4A8_FUSE_RELU2_QUANT", "1") == "1":
             w4a8_grouped_m16_n64_relu2_mxfp8(

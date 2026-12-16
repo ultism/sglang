@@ -15,6 +15,7 @@
 #include "route_rmsnorm_weighted_sum.cuh"
 #include "w4a8_grouped_m16_n64.cuh"
 #include "w4a8_grouped_m16_dual_n64_tme.cuh"
+#include "w4a8_grouped_m16_dual_n64_tme_w13.cuh"
 #include "w4a8_grouped_m16_n64_ksplit.cuh"
 #include "w4a8_grouped_m16_pair_m.cuh"
 #include "router_gemm.cuh"
@@ -816,6 +817,76 @@ void w4a8_grouped_m16_dual_n64_tme(
       nullptr, nullptr, stream);
 }
 
+void w4a8_grouped_m16_dual_n64_tme_w13(
+    const at::Tensor& a_q,
+    const at::Tensor& a_scale,
+    const at::Tensor& packed_w,
+    const at::Tensor& w_scale,
+    const at::Tensor& expert_rows,
+    const at::Tensor& input_offsets,
+    const at::Tensor& output_offsets,
+    const at::Tensor& tasks,
+    at::Tensor relu2_q,
+    at::Tensor relu2_scales,
+    int64_t n,
+    int64_t k) {
+  check_musa(a_q, "a_q");
+  check_musa(a_scale, "a_scale");
+  check_musa(packed_w, "packed_w");
+  check_musa(w_scale, "w_scale");
+  check_musa(expert_rows, "expert_rows");
+  check_musa(input_offsets, "input_offsets");
+  check_musa(output_offsets, "output_offsets");
+  check_musa(tasks, "tasks");
+  check_musa(relu2_q, "relu2_q");
+  check_musa(relu2_scales, "relu2_scales");
+  TORCH_CHECK(a_q.scalar_type() == at::kByte, "a_q must be uint8");
+  TORCH_CHECK(a_scale.scalar_type() == at::kFloat, "a_scale must be float32");
+  TORCH_CHECK(packed_w.scalar_type() == at::kByte, "packed_w must be uint8");
+  TORCH_CHECK(w_scale.scalar_type() == at::kFloat, "w_scale must be float32");
+  TORCH_CHECK(expert_rows.scalar_type() == at::kInt, "expert_rows must be int32");
+  TORCH_CHECK(input_offsets.scalar_type() == at::kInt,
+              "input_offsets must be int32");
+  TORCH_CHECK(output_offsets.scalar_type() == at::kInt,
+              "output_offsets must be int32");
+  TORCH_CHECK(tasks.scalar_type() == at::kInt, "tasks must be int32");
+  TORCH_CHECK(relu2_q.scalar_type() == at::kByte, "relu2_q must be uint8");
+  TORCH_CHECK(relu2_scales.scalar_type() == at::kFloat,
+              "relu2_scales must be float32");
+  TORCH_CHECK(n % 128 == 0 && k % 32 == 0, "N must be 128-aligned, K 32-aligned");
+  TORCH_CHECK(packed_w.dim() == 3 && packed_w.size(1) == n &&
+                  packed_w.size(2) == k / 2,
+              "packed_w must be [experts, N, K/2]");
+  TORCH_CHECK(w_scale.dim() == 3 && w_scale.size(1) == k / 32 &&
+                  w_scale.size(2) == n,
+              "w_scale must be [experts, K/32, N] for K-major layout");
+  TORCH_CHECK(tasks.dim() == 2 && tasks.size(1) == 3,
+              "tasks must be [num_tasks, 3]");
+  TORCH_CHECK(a_q.size(1) == k && a_scale.size(1) == k / 32,
+              "activation shape mismatch");
+  TORCH_CHECK(relu2_q.dim() == 2 && relu2_q.size(1) == n,
+              "relu2_q must be [rows, N]");
+  TORCH_CHECK(relu2_scales.dim() == 2 && relu2_scales.size(1) == n / 32,
+              "relu2_scales must be [rows, N/32]");
+
+  const int experts = static_cast<int>(packed_w.size(0));
+  const int num_tasks = static_cast<int>(tasks.size(0));
+  if (num_tasks == 0) return;
+  auto descriptors = get_w4a8_tme_descriptors(
+      packed_w.data_ptr<uint8_t>(), w_scale.data_ptr<float>(),
+      experts, static_cast<int>(n), static_cast<int>(k));
+  musaStream_t stream = at::musa::getCurrentMUSAStream();
+  k32::m16_dual_n64_tme_w13::launch_w4a8_grouped_m16_dual_n64_tme_w13(
+      descriptors.first, descriptors.second,
+      a_q.data_ptr<uint8_t>(), a_scale.data_ptr<float>(),
+      relu2_q.data_ptr<uint8_t>(), relu2_scales.data_ptr<float>(),
+      expert_rows.data_ptr<int32_t>(), input_offsets.data_ptr<int32_t>(),
+      output_offsets.data_ptr<int32_t>(),
+      reinterpret_cast<const k32::grouped_contiguous::Task*>(
+          tasks.data_ptr<int32_t>()),
+      num_tasks, experts, static_cast<int>(n), static_cast<int>(k), stream);
+}
+
 void w4a8_grouped_m16_n64_relu2_mxfp8(
     const at::Tensor& a_q,
     const at::Tensor& a_scale,
@@ -1409,6 +1480,14 @@ TORCH_LIBRARY(ergo_musa, m) {
   m.impl(
       "w4a8_grouped_m16_dual_n64_tme", torch::kMUSA,
       &w4a8_grouped_m16_dual_n64_tme);
+  m.def(
+      "w4a8_grouped_m16_dual_n64_tme_w13(Tensor a_q, Tensor a_scale, "
+      "Tensor packed_w, Tensor w_scale, Tensor expert_rows, "
+      "Tensor input_offsets, Tensor output_offsets, Tensor tasks, "
+      "Tensor(a!) relu2_q, Tensor(b!) relu2_scales, int n, int k) -> ()");
+  m.impl(
+      "w4a8_grouped_m16_dual_n64_tme_w13", torch::kMUSA,
+      &w4a8_grouped_m16_dual_n64_tme_w13);
   m.def(
       "w4a8_grouped_m16_n64_relu2_mxfp8(Tensor a_q, Tensor a_scale, "
       "Tensor packed_w, Tensor w_scale, Tensor expert_rows, "

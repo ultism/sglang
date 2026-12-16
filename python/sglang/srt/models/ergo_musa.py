@@ -15,6 +15,7 @@ default to the w4a8 backend and must not be used with the reference backend.
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 from contextlib import nullcontext
@@ -845,6 +846,7 @@ class ErgoRoutedExperts(nn.Module):
         packed_hidden: torch.Tensor,
         counts: torch.Tensor,
         max_routes: int | None = None,
+        use_fused_w13: bool = False,
     ) -> torch.Tensor:
         """Evaluate DeepEP low-latency packed expert slots."""
         if self.backend != "w4a8":
@@ -881,6 +883,7 @@ class ErgoRoutedExperts(nn.Module):
                 local_norm_scale,
                 eps=1e-12,
                 max_routes=max_routes,
+                use_fused_w13=use_fused_w13,
             )
         return w4a8_packed_expert_forward(
             packed_hidden,
@@ -891,6 +894,7 @@ class ErgoRoutedExperts(nn.Module):
             self.down_proj_scale,
             local_norm_scale,
             eps=1e-12,
+            use_fused_w13=use_fused_w13,
         )
 
 
@@ -1434,13 +1438,28 @@ class ErgoMoE(nn.Module):
                     prefill_step = max(
                         8, min(prefill_step, int(max_tokens_per_rank))
                     )
+                fused_w13_min_tokens = int(
+                    os.environ.get(
+                        "SGLANG_ERGO_W4A8_FUSED_W13_MIN_TOKENS", "128"
+                    )
+                )
+                use_fused_prefill_w13 = (
+                    os.environ.get(
+                        "SGLANG_ERGO_W4A8_FUSED_W13_PREFILL", "0"
+                    )
+                    == "1"
+                    and hidden_states.shape[0] > fused_w13_min_tokens
+                )
                 with _profile_region("ergo_deepep_dispatch_combine"):
                     routed = deepep_low_latency_prefill_forward(
                         hidden_states,
                         dispatch_ids,
                         topk.topk_weights,
                         self.experts.dispatch_num_experts,
-                        self.experts.forward_packed,
+                        functools.partial(
+                            self.experts.forward_packed,
+                            use_fused_w13=use_fused_prefill_w13,
+                        ),
                         prefill_step,
                         max_tokens_per_rank=max_tokens_per_rank,
                         token_group=prefill_token_group,
