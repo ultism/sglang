@@ -1396,10 +1396,12 @@ barrier 等待会随 chunk 数近似线性累积，而不是只影响首 token �
 需要区分“硬件 FP8 峰值”和“Ergo 当前 kernel/系统的有效吞吐”，两者不能
 混用。
 
-**单卡 dense FP8 校准**：在 S5000 上用 `torch._scaled_mm` 做
-8192×8192×8192 FP8 GEMM，实测约 **689 TFLOPS/卡**。这是短时 dense
-微基准，不是厂商规格，也不代表 MoE serving 能达到该值；按线性外推，
-32 卡硬件峰值约 **22.0 PFLOPS**。
+**Dense FP8 校准**：在 S5000 上用 `torch._scaled_mm` 做
+8192×8192×8192 FP8 GEMM，单卡实测约 **689 TFLOPS/卡**；8 卡同时跑时
+各卡约 **614–668 TFLOPS**，均值约 **642 TFLOPS/卡**。这是短时 dense
+微基准，不是厂商规格，也不代表 MoE serving 能达到该值。按单卡线性外推，
+32 卡硬件峰值约 **22.0 PFLOPS**；按 8 卡并发均值外推约 **20.5 PFLOPS**，
+后者更适合作为多卡利用率分母。
 
 **Ergo 有效 FLOPs**：短上下文先只算 63 个 MoE 层、每 token 选 8 个专家，
 每个专家 W13+W2 共 `4 × hidden × moe_intermediate` FLOPs，因此
@@ -1409,9 +1411,9 @@ barrier 等待会随 chunk 数近似线性累积，而不是只影响首 token �
 ```
 
 不含 attention、shared expert、padding 和通信。对应理想计算屋顶线约为
-`22.0e15 / 67.6e9 ≈ 325,000 token/s`，这只是完美 scaling、无通信、
-无 padding 的理论上限，**不是可实现的 serving 指标**；长上下文还要另加
-attention 的平方项。
+`20.5–22.0e15 / 67.6e9 ≈ 303,000–325,000 token/s`，这只是完美 scaling、
+无通信、无 padding 的理论上限，**不是可实现的 serving 指标**；长上下文
+还要另加 attention 的平方项。
 
 **当前 W4A8 路径校准**：单卡 grouped W4A8 微基准约为 **6.5 TFLOPS/卡**
 （约 dense FP8 峰值的 1%）。按该 kernel 算力做计算上限，32 卡约
@@ -1423,3 +1425,45 @@ DeepEP barrier、attention 和 kernel launch 等串行开销。
 串行执行形态的问题：需要提高 W4A8 主循环效率、融合量化/ReLU²，并让
 通信与计算重叠。上述 FLOPs 只按有效 token/专家计算，未把 padding 计入
 实际硬件工作量；真实效率会更低。
+
+### MATE MegaMoE 裸跑对照：硬件不是 1% 利用率的主因（2026-12-16）
+
+为确认低利用率是否来自 S5000 本身，用摩尔 MATE 0.2.8.post1 自带的
+`bench_mega_moe_prefill.py` 在 138 上裸跑 8-rank `fp8_fp8_mega_moe`，
+形状取 Ergo 的 `hidden=8192、intermediate=4096、topk=8`，事件计时取各
+rank 最大值、10 次样本的中位数。为避免 Kineto/MUPTI 加载影响 MCCL，
+这里只保留端到端事件计时，不使用原脚本的 Kineto 分阶段结果。
+
+两者 FLOPs 都按各自实际 GEMM 工作量计算：MATE 的 W13 是门控的
+`H → 2I`，我方非门控 W13 是 `H → I`，所以不能直接比较延迟，只能比较
+归一化后的 TFLOPS/MFU。下表的“每卡本地形状”按平均路由行数对齐；
+MFU 分母取上述 8 卡并发 dense FP8 均值 642 TFLOPS/卡。
+
+| 每卡本地专家形状（有效路由行数） | MATE p50 | MATE TFLOPS/卡 | MATE MFU | 我方完整本地专家 p50 | 我方 TFLOPS/卡 | 我方 MFU | 算力比 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 9 专家 × 约 228 行（2,048 / 2,052） | **1.923 ms** | **214.37** | **33.4%** | 44.023 ms | 6.256 | 0.97% | **34.3×** |
+| 9 专家 × 512 行（4,608） | **3.547 ms** | **261.53** | **40.7%** | 93.650 ms | 6.604 | 1.03% | **39.6×** |
+| 32 专家 × 512 行（16,384） | **9.976 ms** | **330.65** | **51.5%** | 330.654 ms | 6.651 | 1.04% | **49.7×** |
+| 32 专家 × 2048 行（65,536） | **33.483 ms** | **394.06** | **61.3%** | 1325.340 ms | 6.637 | 1.03% | **59.4×** |
+
+我方“完整本地专家”包括 MXFP8 输入量化、W13、ReLU²+量化、W2 和
+RMSNorm/归一化，不含 DeepEP dispatch/combine；MATE 端到端包含其融合
+kernel 内的路由/dispatch/combine。也就是说，我方口径反而少算了一部分
+开销。另测我方 9 专家 × 228 行的纯 W13+W2 kernel 合计约 42.925 ms、
+**6.416 TFLOPS/卡**，与完整路径接近，说明本地量化/激活不是主要差距。
+
+这个对照**不支持“硬件本身只能跑到约 1%”的判断**：同一硬件上，摩尔
+自己的 FP8 MegaMoE 能跑到约 214–394 TFLOPS/卡、33%–61% MFU。双方数值
+契约不同，不能把 394 TFLOPS 直接当作 MXFP4 的可达承诺：
+
+- MATE：FP8×FP8、per-K128 scale、M256×N256×K128、TME 双缓冲、
+  4 个 MMA squad、门控 SwiGLU；
+- 我方：MXFP4 权重在线解码、MXFP8 per-K32 scale、M16×N64×K32、
+  128 线程串行 K32 scale/MMA、非门控 ReLU²。
+
+因此，后续若继续冲 1000 token/s，第一优先级应是重做 W4A8 主循环和
+tile/流水形态，而不是继续归因于硬件或只调 DeepEP。FP4 解码和 per-K32
+scale 确实有额外成本，但目前没有证据表明它们足以解释 34–59× 的差距；
+需要同形状消融才能拆分。即使 W4A8 大幅提速，combine/barrier 与负载均衡
+仍需单独处理，端到端收益不能按 kernel 倍数直接外推。MATE 当前也只支持
+节点内至多 8 rank，上述数字不是 32 卡 serving 预测。
