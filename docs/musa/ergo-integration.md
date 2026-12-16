@@ -1608,6 +1608,55 @@ MATE `masked_moe_gemm_8bit` 单次 W13/W2 分别约 **0.239/0.238 ms**；
 `layer1-experts0-8-fp8-k128.safetensors`（FP8 权重与 block scale）及
 对应 JSON 报告。
 
+### 为什么我方 W4A8 只有约 25 TFLOPS：同形状主循环对照（2026-12-16）
+
+用完全相同的非门控形状补了一组纯 GEMM 对照：9 个专家、每 expert
+512 行、W13 为 `8192 → 4096`、W2 为 `4096 → 8192`，总有效计算量为
+**0.618475 TFLOP**。以下都是 W13+W2，不含 DeepEP、attention、RMSNorm；
+我方 W13 也不含额外激活量化 epilogue。
+
+| 实现 | 权重/激活与 scale | W13+W2 | 有效算力 |
+| --- | --- | ---: | ---: |
+| 我方 TME | FP4 权重、FP8 激活；权重/激活均 per-K32 scale | 24.076 ms | **25.69 TFLOPS** |
+| MATE `masked_moe_gemm_8bit` | FP8×FP8；128×128 block scale | 1.330 ms | **464.9 TFLOPS** |
+| MATE `ragged_m_moe_gemm_8bit` | FP8×FP8；128×128 block scale | **1.078 ms** | **573.9 TFLOPS** |
+| MUBIN FP4FP8（仅参考） | FP4 权重 per-K32、激活 per-token scale | **1.118 ms** | **552.8 TFLOPS** |
+
+**同样是 FP4 权重，MUBIN 参考实现能到约 553 TFLOPS**，所以“FP4
+本身只能跑二三十 TFLOPS”不成立。MUBIN 真实模型会 NaN、激活 scale 也
+是 per-token，不能作为接入候选；但它足以证明主循环形态才是主因。
+
+从生成 kernel 和我方源码可以直接看到结构性差异：
+
+| 结构项 | 我方 TME | MATE `ragged_m` |
+| --- | --- | --- |
+| CTA tile | M16 × N128（双 N64）× K32 | **M256 × N256 × K128** |
+| 线程 / MMA squad | 128 / 1 | **512 / 4（2×2）** |
+| 供给路径 | W 走 TME，A/scale 走 LDGSTS；单级 raw pipeline | **A/B 都走 TME；stage2 双缓冲** |
+| scale | 每 K32 都参与 FP32 累加修正 | **每 128×128 block 一个 scale** |
+| W13 每 expert CTA 数 | 32×32×256 = **262,144** | 2×16×64 = **2,048** |
+| 每 CTA 计算量 | 0.131 MFLOP | **16.777 MFLOP** |
+| 每 CTA 逻辑搬运量 | 3,136 B | **约 66.6 KB** |
+| 算术强度 | **约 41.8 FLOP/B** | **约 252 FLOP/B** |
+
+这里最关键的是 **M 维复用**。M=512 时，我方 M16 要切成 32 个 M-tile，
+同一份权重会被反复加载 32 次；MATE M256 只需 2 个 M-tile，权重读取次数
+直接少 16 倍。N256 又比我方 N128 少一倍 A tile 重复读取；K128 让 scale
+应用次数比我方 K32 少 4 倍，TME 事务也更大。CTA 数则相差 128 倍，小
+CTA 的调度、barrier 和供数开销不能被大 tile 摊薄。
+
+按 8 卡并发 dense FP8 校准值 642 TFLOPS/卡归一化，我方纯 GEMM 约
+**4.0%**，MATE/MUBIN 约 **86%–89%**。实测差距大于 6 倍算术强度差，
+说明我方的小事务和单 squad 流水还进一步损失了带宽与 MMA 利用率；要
+精确拆分 DRAM/L2 命中仍需硬件计数器，但主循环结构的主因已经明确。
+
+这也解释了为什么之前的 TME/K-major 优化“很努力但只有二十多 TFLOPS”：
+它把旧 M16/pair 路径从约 6.45 提到约 25 TFLOPS，已经是约 4 倍，但只
+改善了供给方式，**没有改变 M16 的权重复用、K32 scale 和单 squad 结构**。
+继续微调这条主循环很难追到数百 TFLOPS；prefill 应转向大 tile、多 squad、
+双缓冲 TME，或者直接使用 MATE FP8。decode 的小 M 形状不能照搬大 tile，
+仍需单独保留小 M/K-split 路径。
+
 **MATE 组合的边界**：
 
 - `MegaMoESymmBuffer` 断言通信组大小不超过 8，并依赖 MUSA IPC，因此
