@@ -1390,3 +1390,36 @@ barrier 等待会随 chunk 数近似线性累积，而不是只影响首 token �
 因此 tile 级 EPLB 重排是长上下文 prefill 的必要优化，收益面比短请求更大。
 目前只完成了 2K/2065/8K 实测，80K/800K 的具体收益仍待按 80K 口径复测，
 不能直接外推长上下文倍数。
+
+### Prefill 算力标定与上限（2026-12-16）
+
+需要区分“硬件 FP8 峰值”和“Ergo 当前 kernel/系统的有效吞吐”，两者不能
+混用。
+
+**单卡 dense FP8 校准**：在 S5000 上用 `torch._scaled_mm` 做
+8192×8192×8192 FP8 GEMM，实测约 **689 TFLOPS/卡**。这是短时 dense
+微基准，不是厂商规格，也不代表 MoE serving 能达到该值；按线性外推，
+32 卡硬件峰值约 **22.0 PFLOPS**。
+
+**Ergo 有效 FLOPs**：短上下文先只算 63 个 MoE 层、每 token 选 8 个专家，
+每个专家 W13+W2 共 `4 × hidden × moe_intermediate` FLOPs，因此
+
+```
+63 × 8 × 4 × 8192 × 4096 ≈ 67.6 GFLOP/token
+```
+
+不含 attention、shared expert、padding 和通信。对应理想计算屋顶线约为
+`22.0e15 / 67.6e9 ≈ 325,000 token/s`，这只是完美 scaling、无通信、
+无 padding 的理论上限，**不是可实现的 serving 指标**；长上下文还要另加
+attention 的平方项。
+
+**当前 W4A8 路径校准**：单卡 grouped W4A8 微基准约为 **6.5 TFLOPS/卡**
+（约 dense FP8 峰值的 1%）。按该 kernel 算力做计算上限，32 卡约
+`32 × 6.5e12 / 67.6e9 ≈ 3,100 token/s`。当前端到端约 600 token/s，
+约为该 kernel 计算上限的 19%；差距来自量化/激活、tile padding、
+DeepEP barrier、attention 和 kernel launch 等串行开销。
+
+因此“上千 token/s”不是硬件峰值问题，而是当前 grouped W4A8 kernel 和
+串行执行形态的问题：需要提高 W4A8 主循环效率、融合量化/ReLU²，并让
+通信与计算重叠。上述 FLOPs 只按有效 token/专家计算，未把 padding 计入
+实际硬件工作量；真实效率会更低。
