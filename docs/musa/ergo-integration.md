@@ -1499,3 +1499,59 @@ kernel 被 event 明显测短的问题。下表 MUBIN 为纯 W13+W2 GEMM；我�
 承诺我方 per-K32 activation scale 版本也能直接达到该数值，更不能绕过
 真实模型 NaN 去使用 MUBIN。它的价值是提供主循环/大 tile/流水的性能
 上限参照；我方仍需独立实现并完成真实权重数值验收。
+
+### W4A8 TME prefill 与 K-major scale 布局（2026-12-16）
+
+继续优化时把两条问题分开处理：MUBIN 的 NaN 只能作性能参考；我方
+prefill 低利用率则来自可改的实现形态。此前 W4A8 的 weight scale 是
+`[E,N,K/32]` N-major，内层每个 K32 要按 `blocks` 跨步读 64 个 FP32
+scale，实际产生大量无谓访存事务；同时 W13/W2 没有使用 TME，权重和
+scale 都靠普通 global load 供给。
+
+本轮改动：
+
+- W4A8 的 scale 在加载时一次性从 `[E,N,K/32]` 无损转置为
+  `[E,K/32,N]`，所有 W4A8 kernel 统一按 K-major 读取；reference backend
+  仍保留原布局。
+- 新增 `w4a8_grouped_m16_dual_n64_tme.cuh`：M16 双 N64 task、
+  packed-W TME、W-scale TME、A/scale LDGSTS、下一 K32 预取，输出仍为
+  FP32；W13 后接原有 ReLU²+MXFP8 量化，W2 后接原有归一化。
+- **TME 成为 prefill 的正式路径**（`tokens > 128` 且 N/K 对齐），不再
+  通过 `SGLANG_ERGO_W4A8_PREFILL_TME=0` 回退到旧 prefill GEMM。旧
+  pair-M/M16 路径只保留给 decode 和不支持的形状。
+- 修复 pair-M 冷 expert 的负行数回绕：`counts_pairs` 会把 1–31 行的
+  expert 补成 32 行并生成第二个 M16 task，`valid_rows0` 可能为负；
+  原代码在无符号循环边界下会变成巨大正数，造成非法访存。现在先钳到
+  0。该修复也覆盖 compact pair-M 路径。
+
+**裸 W13+W2 微基准**（真实形状、K-major scale；我方 W13 含
+ReLU²+MXFP8 epilogue）：
+
+| 每卡本地形状 | 旧 M16/pair 路径 | TME 路径 | 加速比 |
+| --- | ---: | ---: | ---: |
+| 9 专家 × 约 228 行 | 42.673 ms / 6.45 TFLOPS | **12.937 ms / 21.29 TFLOPS** | **3.30×** |
+| 9 专家 × 512 行 | 91.328 ms / 6.77 TFLOPS | **26.536 ms / 23.31 TFLOPS** | **3.44×** |
+| 32 专家 × 512 行 | 322.485 ms / 6.82 TFLOPS | **90.797 ms / 24.22 TFLOPS** | **3.55×** |
+| 32 专家 × 2048 行 | 1290.868 ms / 6.81 TFLOPS | **351.092 ms / 25.05 TFLOPS** | **3.68×** |
+
+**真实权重 prefill 路径**（layer 1、9 个本地 expert、真实 MXFP4 权重，
+TME 与旧 pair-M 输出逐位一致）：
+
+| tokens | 旧 pair-M | TME | 加速比 |
+| --- | ---: | ---: | ---: |
+| 256 | 31.006 ms | **13.586 ms** | **2.28×** |
+| 512 | 61.315 ms | **26.291 ms** | **2.33×** |
+| 2048 | 245.261 ms | **105.551 ms** | **2.32×** |
+
+四机 DP4 冷请求复测（同一启动脚本、tile EPLB map、2K/2065/8K，
+`cached_tokens=0`）：
+
+| prompt | 此前最佳 TTFT | TME TTFT |
+| --- | ---: | ---: |
+| 2048 | 3.34 s | **1.96 s** |
+| 2065 | 4.01 s | **2.58 s** |
+| 8192 | 13.67 s | **7.63 s** |
+
+TME 路径在真实权重、真实四机路由和 DSpark warmup 下均通过；上述
+TTFT 是端到端结果，不是 kernel 线性外推。当前仍与 MUBIN 参考上限
+有差距，但 MUBIN 的真实模型 NaN 没有改变，不能作为替换候选。
