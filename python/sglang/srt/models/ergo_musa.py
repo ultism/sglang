@@ -686,6 +686,13 @@ class ErgoRoutedExperts(nn.Module):
                 self.up_proj_scale = _ue8m0_to_float(self.up_proj_scale)
             if self.down_proj_scale.dtype == torch.uint8:
                 self.down_proj_scale = _ue8m0_to_float(self.down_proj_scale)
+            # W4A8 kernels consume [expert, K/32, N] FP32 scales.  Keep the
+            # reference backend in the checkpoint's original [expert, N, K/32]
+            # layout; only the W4A8 path is transposed here, once at load.
+            if self.up_proj_scale.shape[1] == self.up_proj.shape[1]:
+                self.up_proj_scale = self.up_proj_scale.transpose(1, 2).contiguous()
+            if self.down_proj_scale.shape[1] == self.down_proj.shape[1]:
+                self.down_proj_scale = self.down_proj_scale.transpose(1, 2).contiguous()
             return
         if self.backend != "reference":
             return

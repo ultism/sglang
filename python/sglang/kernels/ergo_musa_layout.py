@@ -31,6 +31,8 @@ from sglang.kernels.ergo_musa_ops import (
     scatter_packed_compact,
     scatter_rows,
     w4a8_grouped_m16_n64,
+    w4a8_grouped_m16_dual_n64_tme,
+    w4a8_grouped_m16_n64_relu2_mxfp8,
     w4a8_grouped_m16_n64_ksplit,
     w4a8_grouped_m16_pair_m,
 )
@@ -178,8 +180,16 @@ def _w4a8_expert_forward_chunk(
     # Keep the large DeepEP receive buffer in BF16. Only the bounded
     # per-chunk workspace needs FP32.
     max_padded = tokens * topk + num_local_experts * (TILE_M - 1)
+    use_tme = (
+        not pre_scattered
+        and tokens > 128
+        and os.environ.get("SGLANG_ERGO_W4A8_PREFILL_TME", "1") == "1"
+        and intermediate % 128 == 0
+        and hidden % 128 == 0
+    )
     use_pair_m = (
-        (
+        not use_tme
+        and (
             force_pair_m is True
             or (
                 layout is None
@@ -206,6 +216,26 @@ def _w4a8_expert_forward_chunk(
     route_rows = None if pre_scattered else layout["route_rows"]
     total_padded = layout["total_padded"]
     w13_tasks, w2_tasks = layout["tasks"]
+    if use_tme:
+        max_m_tiles = layout["max_m_tiles"]
+        w13_tme_tasks = torch.empty(
+            (num_local_experts * max_m_tiles * (intermediate // 128), 3),
+            dtype=torch.int32,
+            device=hidden_states.device,
+        )
+        w2_tme_tasks = torch.empty(
+            (num_local_experts * max_m_tiles * (hidden // 128), 3),
+            dtype=torch.int32,
+            device=hidden_states.device,
+        )
+        build_tasks(
+            counts, num_local_experts, max_m_tiles, intermediate // 128,
+            w13_tme_tasks,
+        )
+        build_tasks(
+            counts, num_local_experts, max_m_tiles, hidden // 128,
+            w2_tme_tasks,
+        )
 
     if pre_scattered:
         max_padded = tokens
@@ -244,7 +274,12 @@ def _w4a8_expert_forward_chunk(
         max_padded, intermediate, dtype=torch.float32,
         device=hidden_states.device,
     )
-    if use_pair_m:
+    if use_tme:
+        w4a8_grouped_m16_dual_n64_tme(
+            q0, s0, up_proj, up_scale, counts, output_offsets, output_offsets,
+            w13_tme_tasks, w13_out, intermediate, hidden,
+        )
+    elif use_pair_m:
         w4a8_grouped_m16_pair_m(
             q0, s0, up_proj, up_scale, counts, output_offsets, output_offsets,
             w13_tasks, w13_out, intermediate, hidden,
@@ -285,7 +320,12 @@ def _w4a8_expert_forward_chunk(
         max_padded, hidden, dtype=torch.float32,
         device=hidden_states.device,
     )
-    if use_pair_m:
+    if use_tme:
+        w4a8_grouped_m16_dual_n64_tme(
+            q1, s1, down_proj, down_scale, counts, output_offsets,
+            output_offsets, w2_tme_tasks, w2_out, hidden, intermediate,
+        )
+    elif use_pair_m:
         w4a8_grouped_m16_pair_m(
             q1, s1, down_proj, down_scale, counts, output_offsets,
             output_offsets, w2_tasks, w2_out, hidden, intermediate,
@@ -601,6 +641,31 @@ def w4a8_packed_expert_forward(
         bool(force_ksplit)
         and os.environ.get("SGLANG_ERGO_W4A8_KSPLIT", "1") == "1"
     )
+    use_tme = (
+        not use_ksplit
+        and os.environ.get("SGLANG_ERGO_W4A8_PREFILL_TME", "1") == "1"
+        and intermediate % 128 == 0
+        and hidden % 128 == 0
+    )
+    if use_tme:
+        w13_tme_tasks = torch.empty(
+            (local_experts * max_m_tiles * (intermediate // 128), 3),
+            dtype=torch.int32,
+            device=device,
+        )
+        w2_tme_tasks = torch.empty(
+            (local_experts * max_m_tiles * (hidden // 128), 3),
+            dtype=torch.int32,
+            device=device,
+        )
+        build_tasks(
+            task_counts, local_experts, max_m_tiles, intermediate // 128,
+            w13_tme_tasks,
+        )
+        build_tasks(
+            task_counts, local_experts, max_m_tiles, hidden // 128,
+            w2_tme_tasks,
+        )
     if ksplit_w13 is None:
         ksplit_w13 = int(
             os.environ.get(
@@ -637,17 +702,34 @@ def w4a8_packed_expert_forward(
             w13_partial.view(w13_split, rows, intermediate),
             q1, s1, counts, max_rows, intermediate, w13_split,
         )
-    else:
-        w13_out = torch.zeros(
+    elif use_tme:
+        w13_out = torch.empty(
             rows, intermediate, dtype=torch.float32, device=device
         )
-        w4a8_grouped_m16_n64(
+        w4a8_grouped_m16_dual_n64_tme(
             q0, s0, up_proj, up_scale, task_counts, offsets, offsets,
-            w13_tasks, w13_out, intermediate, hidden,
+            w13_tme_tasks, w13_out, intermediate, hidden,
         )
         relu2_mxfp8_packed_noact(
             w13_out, q1, s1, counts, max_rows, intermediate
         )
+    else:
+        if os.environ.get("SGLANG_ERGO_W4A8_FUSE_RELU2_QUANT", "1") == "1":
+            w4a8_grouped_m16_n64_relu2_mxfp8(
+                q0, s0, up_proj, up_scale, task_counts, offsets, offsets,
+                w13_tasks, q1, s1, intermediate, hidden,
+            )
+        else:
+            w13_out = torch.zeros(
+                rows, intermediate, dtype=torch.float32, device=device
+            )
+            w4a8_grouped_m16_n64(
+                q0, s0, up_proj, up_scale, task_counts, offsets, offsets,
+                w13_tasks, w13_out, intermediate, hidden,
+            )
+            relu2_mxfp8_packed_noact(
+                w13_out, q1, s1, counts, max_rows, intermediate
+            )
 
     row_experts = torch.arange(
         local_experts, dtype=torch.int32, device=device
@@ -675,6 +757,23 @@ def w4a8_packed_expert_forward(
             local_experts,
             eps,
             w2_split,
+        )
+    elif use_tme:
+        w2_out = torch.empty(rows, hidden, dtype=torch.float32, device=device)
+        w4a8_grouped_m16_dual_n64_tme(
+            q1, s1, down_proj, down_scale, task_counts, offsets, offsets,
+            w2_tme_tasks, w2_out, hidden, intermediate,
+        )
+        route_rmsnorm_normalize_packed_bf16(
+            w2_out,
+            row_experts,
+            expert_norm_scale,
+            normalized,
+            counts,
+            max_rows,
+            hidden,
+            local_experts,
+            eps,
         )
     else:
         w2_out = torch.zeros(rows, hidden, dtype=torch.float32, device=device)

@@ -15,9 +15,9 @@ part of this conversion.
 The output is laid out per layer:
 
     <output>/layer_<L>/up_proj.bin          uint8 [Esel, 4096, 4096]
-    <output>/layer_<L>/up_proj_scale.f32    float32 [Esel, 4096, 256]
+    <output>/layer_<L>/up_proj_scale.f32    float32 [Esel, 256, 4096]
     <output>/layer_<L>/down_proj.bin        uint8 [Esel, 8192, 2048]
-    <output>/layer_<L>/down_proj_scale.f32  float32 [Esel, 8192, 128]
+    <output>/layer_<L>/down_proj_scale.f32  float32 [Esel, 128, 8192]
     <output>/layer_<L>/experts.json         selected expert ids
 
 Run this on the machine that mounts the checkpoint (136/137). A default
@@ -142,6 +142,8 @@ def main() -> None:
                 if array.dtype != np.uint8 or array.shape[1:] != (rows, cols):
                     raise ValueError(f"unexpected {name} shape/dtype: {array.shape} {array.dtype}")
                 array = ue8m0_to_float32(array)
+                # W4A8 kernels consume K-major scales [E, K/32, N].
+                array = array.transpose(0, 2, 1)
                 out_name = leaf.replace("_scale", "_scale.f32")
             else:
                 if array.dtype != np.uint8 or array.shape[1:] != (rows, cols):

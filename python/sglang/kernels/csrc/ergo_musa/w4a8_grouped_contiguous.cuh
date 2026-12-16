@@ -119,7 +119,7 @@ __global__ __launch_bounds__(128) void w4a8_grouped_contiguous_kernel(
     }
     for (int index = threadIdx.x; index < TILE_N; index += blockDim.x) {
       smem_scale_w[index] =
-          expert_w_scale[(tile_n + index) * blocks + block];
+          expert_w_scale[block * n_total + tile_n + index];
     }
     __syncthreads();
 

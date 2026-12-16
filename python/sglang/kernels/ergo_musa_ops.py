@@ -71,6 +71,10 @@ route_rmsnorm_normalize_ksplit_packed_bf16 = (
     torch.ops.ergo_musa.route_rmsnorm_normalize_ksplit_packed_bf16
 )
 w4a8_grouped_m16_n64 = torch.ops.ergo_musa.w4a8_grouped_m16_n64
+w4a8_grouped_m16_dual_n64_tme = torch.ops.ergo_musa.w4a8_grouped_m16_dual_n64_tme
+w4a8_grouped_m16_n64_relu2_mxfp8 = (
+    torch.ops.ergo_musa.w4a8_grouped_m16_n64_relu2_mxfp8
+)
 w4a8_grouped_m16_n64_ksplit = torch.ops.ergo_musa.w4a8_grouped_m16_n64_ksplit
 w4a8_grouped_m16_pair_m = torch.ops.ergo_musa.w4a8_grouped_m16_pair_m
 router_gemm_shared = torch.ops.ergo_musa.router_gemm_shared
@@ -103,6 +107,8 @@ __all__ = [
     "route_rmsnorm_normalize_packed_bf16",
     "route_rmsnorm_normalize_ksplit_packed_bf16",
     "w4a8_grouped_m16_n64",
+    "w4a8_grouped_m16_dual_n64_tme",
+    "w4a8_grouped_m16_n64_relu2_mxfp8",
     "w4a8_grouped_m16_n64_ksplit",
     "w4a8_grouped_m16_pair_m",
     "router_gemm_shared",

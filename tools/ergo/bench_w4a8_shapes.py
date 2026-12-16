@@ -39,18 +39,22 @@ def make_weights(device):
             0, 256, (LOCAL_EXPERTS, INTERMEDIATE, HIDDEN // 2),
             dtype=torch.uint8, device=device,
         ),
-        "up_scale": torch.rand(
-            LOCAL_EXPERTS, INTERMEDIATE, HIDDEN // 32,
-            dtype=torch.float32, device=device,
-        ) * 0.01 + 0.001,
+        "up_scale": (
+            torch.rand(
+                LOCAL_EXPERTS, INTERMEDIATE, HIDDEN // 32,
+                dtype=torch.float32, device=device,
+            ) * 0.01 + 0.001
+        ).transpose(1, 2).contiguous(),
         "down_proj": torch.randint(
             0, 256, (LOCAL_EXPERTS, HIDDEN, INTERMEDIATE // 2),
             dtype=torch.uint8, device=device,
         ),
-        "down_scale": torch.rand(
-            LOCAL_EXPERTS, HIDDEN, INTERMEDIATE // 32,
-            dtype=torch.float32, device=device,
-        ) * 0.01 + 0.001,
+        "down_scale": (
+            torch.rand(
+                LOCAL_EXPERTS, HIDDEN, INTERMEDIATE // 32,
+                dtype=torch.float32, device=device,
+            ) * 0.01 + 0.001
+        ).transpose(1, 2).contiguous(),
         "expert_norm_scale": torch.rand(
             LOCAL_EXPERTS, HIDDEN, dtype=torch.float32, device=device
         ) * 0.1 + 0.95,

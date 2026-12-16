@@ -13,9 +13,13 @@ device = "musa"
 torch.manual_seed(123)
 weights = {
     "up_proj": torch.randint(0, 256, (E, I, H // 2), dtype=torch.uint8, device=device),
-    "up_scale": torch.rand(E, I, H // 32, dtype=torch.float32, device=device) * 0.01 + 0.001,
+    "up_scale": (
+        torch.rand(E, I, H // 32, dtype=torch.float32, device=device) * 0.01 + 0.001
+    ).transpose(1, 2).contiguous(),
     "down_proj": torch.randint(0, 256, (E, H, I // 2), dtype=torch.uint8, device=device),
-    "down_scale": torch.rand(E, H, I // 32, dtype=torch.float32, device=device) * 0.01 + 0.001,
+    "down_scale": (
+        torch.rand(E, H, I // 32, dtype=torch.float32, device=device) * 0.01 + 0.001
+    ).transpose(1, 2).contiguous(),
     "expert_norm_scale": torch.rand(E, H, dtype=torch.float32, device=device) * 0.1 + 0.95,
 }
 

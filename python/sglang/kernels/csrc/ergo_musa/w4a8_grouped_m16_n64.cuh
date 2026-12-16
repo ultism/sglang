@@ -10,11 +10,13 @@ using namespace mute;
 
 // Native MP31_16x64x32_F32E4M3E4M3_SS. Both the task map and this kernel use
 // N=64; no fallback to M16/N128 and no mixed-expert B tile is allowed.
+template <bool FUSE_RELU2_QUANT = false>
 __global__ __launch_bounds__(128) void w4a8_grouped_m16_n64_kernel(
     const uint8_t* a_q, const uint8_t* packed_w, const float* a_scale,
     const float* w_scale, float* output, const int* expert_rows,
     const int* input_row_offsets, const int* output_row_offsets,
-    const Task* tasks, int experts, int n_total, int k_total) {
+    const Task* tasks, int experts, int n_total, int k_total,
+    uint8_t* relu2_q = nullptr, float* relu2_scales = nullptr) {
   constexpr int M = 16;
   constexpr int N = 64;
   constexpr int K_ATOM = 32;
@@ -36,6 +38,8 @@ __global__ __launch_bounds__(128) void w4a8_grouped_m16_n64_kernel(
   __shared__ float __attribute__((aligned(256))) smem_scale_a[M];
   __shared__ float __attribute__((aligned(256))) smem_scale_w[N];
   __shared__ float __attribute__((aligned(256))) smem_output[M * N];
+  __shared__ float warp_values[4][32];
+  __shared__ float warp_scale[4];
 
   const Task task = tasks[blockIdx.x];
   if (task.expert < 0) return;
@@ -102,7 +106,7 @@ __global__ __launch_bounds__(128) void w4a8_grouped_m16_n64_kernel(
     }
     for (int index = threadIdx.x; index < N; index += blockDim.x) {
       smem_scale_w[index] =
-          expert_w_scale[(tile_n + index) * blocks + block];
+          expert_w_scale[block * n_total + tile_n + index];
     }
     __syncthreads();
     copy(tiled_copy, thread_copy.partition_S(s_a_plain),
@@ -138,11 +142,55 @@ __global__ __launch_bounds__(128) void w4a8_grouped_m16_n64_kernel(
   copy(accumulator, thread_mma.partition_C(staged_output));
   __syncthreads();
   const int output_row_base = output_row_offsets[expert] + tile_m;
-  for (int index = threadIdx.x; index < valid_rows * N; index += blockDim.x) {
-    const int row = index / N;
-    const int column = index % N;
-    output[(output_row_base + row) * n_total + tile_n + column] =
-        smem_output[index];
+  if constexpr (FUSE_RELU2_QUANT) {
+    // W13 epilogue: round to BF16, apply ReLU^2, then MXFP8-quantize each
+    // K32 group.  This matches relu2_mxfp8_packed_noact, but avoids the
+    // FP32 global-memory round trip.
+    constexpr int kGroupsPerRow = N / 32;
+    const int groups = n_total / 32;
+    const int total_groups = valid_rows * kGroupsPerRow;
+    const int iterations = (total_groups + 3) / 4;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    for (int it = 0; it < iterations; ++it) {
+      const int group_index = warp + it * 4;
+      const bool active = group_index < total_groups;
+      const int row = active ? group_index / kGroupsPerRow : 0;
+      const int group_in_tile =
+          active ? group_index - row * kGroupsPerRow : 0;
+      const int column = group_in_tile * 32 + lane;
+      warp_values[warp][lane] =
+          active ? ergo_musa::ergo_relu2_bf16(smem_output[row * N + column])
+                 : 0.0f;
+      __syncthreads();
+      if (lane == 0) {
+        float absmax = ergo_musa::kErgoAmaxFloor;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+          absmax = fmaxf(absmax, fabsf(warp_values[warp][i]));
+        }
+        const float scale = absmax * (1.0f / ergo_musa::kErgoFp8Max);
+        warp_scale[warp] = scale;
+        if (active) {
+          relu2_scales[(output_row_base + row) * groups + tile_n / 32 +
+                       group_in_tile] = scale;
+        }
+      }
+      __syncthreads();
+      if (active) {
+        relu2_q[(output_row_base + row) * n_total + tile_n + column] =
+            __musa_cvt_float_to_fp8(
+                warp_values[warp][lane] * (1.0f / warp_scale[warp]),
+                __MT_SATFINITE, __MT_E4M3);
+      }
+    }
+  } else {
+    for (int index = threadIdx.x; index < valid_rows * N; index += blockDim.x) {
+      const int row = index / N;
+      const int column = index % N;
+      output[(output_row_base + row) * n_total + tile_n + column] =
+          smem_output[index];
+    }
   }
   (void)experts;
 }
@@ -160,6 +208,24 @@ inline void launch_m16_n64(
     w4a8_grouped_m16_n64_kernel<<<task_count, 128>>>(
         a_q, packed_w, a_scale, w_scale, output, expert_rows,
         input_row_offsets, output_row_offsets, tasks, experts, n_total, k_total);
+  }
+}
+
+inline void launch_m16_n64_relu2_mxfp8(
+    const uint8_t* a_q, const uint8_t* packed_w, const float* a_scale,
+    const float* w_scale, uint8_t* relu2_q, float* relu2_scales,
+    const int* expert_rows, const int* input_row_offsets,
+    const int* output_row_offsets, const Task* tasks, int task_count,
+    int experts, int n_total, int k_total) {
+  if (n_total <= 0 || n_total % 64 != 0 || k_total % 32 != 0 ||
+      experts <= 0 || task_count < 0) {
+    throw std::invalid_argument("invalid M16/N64 grouped shape");
+  }
+  if (task_count > 0) {
+    w4a8_grouped_m16_n64_kernel<true><<<task_count, 128>>>(
+        a_q, packed_w, a_scale, w_scale, nullptr, expert_rows,
+        input_row_offsets, output_row_offsets, tasks, experts, n_total,
+        k_total, relu2_q, relu2_scales);
   }
 }
 

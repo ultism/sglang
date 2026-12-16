@@ -119,7 +119,7 @@ __global__ __launch_bounds__(128) void w4a8_grouped_m16_pair_m_kernel(
       }
     }
     for (int index = threadIdx.x; index < N; index += blockDim.x) {
-      smem_scale_b[index] = expert_w_scale[(tile_n + index) * blocks + block];
+      smem_scale_b[index] = expert_w_scale[block * n_total + tile_n + index];
     }
     __syncthreads();
 
