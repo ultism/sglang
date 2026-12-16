@@ -1350,9 +1350,9 @@ cap 256 需要同时把 DeepEP low-latency buffer 按 cap 预分配，否则
 `SGLANG_WARMUP_DP_PROMPT_TOKENS_LIST="2048,2065,8192"`，启动时逐长度、
 逐 DP rank 预热；80K 是否需要额外长度待后续按 80K 口径验证。
 
-当前调优代码提交为 `70d4713496`，对应镜像
-`172.31.0.140:8080/library/sglang-musa:ergo-70d4713496-musa52-py312-torch2.13`
-（digest `sha256:1fdb9a15d222acb2a8d4d38e5c0b2f8899fcd57b4da27441912e1b2227aaa753`）。
+当前调优代码提交为 `c6b7ca039e`，对应镜像
+`172.31.0.140:8080/library/sglang-musa:ergo-c6b7ca039e-musa52-py312-torch2.13`
+（digest `sha256:0cdc96d87cbfc468a482b7022e2e8580a8dd924d5f745bfe77ce4fa523d1c256`）。
 
 最终手工镜像按 `2048,2065,8192` 逐长度、逐 DP rank 预热后，首个请求不再
 支付百秒级 JIT：2048 为 3.89 s、2065 为 4.33 s、8192 为 15.59 s。
@@ -1360,3 +1360,26 @@ cap 256 需要同时把 DeepEP low-latency buffer 按 cap 预分配，否则
 均为 8.0；round 0 为 24.43 s（batch-4 首次编译），round 1 为 8.38 s。
 GPUStack 模型配置已同步为调优参数并保持 replicas 0；在用户确认前，
 不恢复生产副本。
+
+### 按 W4A8 padded tile 重排 EPLB（2026-12-16）
+
+确认 combine 主要是 barrier 等待后，进一步按 prefill 真实路由统计重排
+288 槽 EP32 map。原 map 只按 token 数均衡，W4A8 实际代价取决于每个
+expert 的 padded M16 tile 数。`rebalance_eplb.py --metric tiles` 用 32 rank、
+每 rank 9 槽做贪心重排后，63 个 MoE 层的 tile max/mean 从平均 **2.73**
+降到 **1.63**，最大层从 3.85 降到 2.22，63/63 层均改善。新 map 为
+`tools/ergo/eplb_map288_ep32_tile.json`。
+
+同口径复测（DP4、cap 256、per-rank HCA、mem 0.85，热内核、冷缓存）：
+
+| prompt | 重排前 TTFT | tile 重排后 TTFT |
+| --- | ---: | ---: |
+| 2048 | 3.83–3.89 s | **3.34 s** |
+| 2065 | 4.33 s | **4.01 s** |
+| 8192 | 15.61–15.69 s | **13.67 s** |
+
+MUPTI 复核：MoE dispatch/combine 区域从 3.731 s 降到 **2.873 s**；
+combine 墙钟从 1.626 s 降到 **1.060 s**，W4A8 从 0.996 s 降到 **0.834 s**。
+这说明收益确实来自 W4A8 计算和 barrier 等待一起下降，而不是单纯通信
+调参。相同 2065-token、64-token decode 的四并发输出与基线逐 token 一致，
+接受长度仍为 8.0；热轮 8.50 s。

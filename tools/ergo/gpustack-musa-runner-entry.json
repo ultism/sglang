@@ -6,7 +6,7 @@
   "service": "sglang",
   "service_version": "0.5.23",
   "platform": "linux/amd64",
-  "docker_image": "172.31.0.140:8080/library/sglang-musa:ergo-70d4713496-musa52-py312-torch2.13",
+  "docker_image": "172.31.0.140:8080/library/sglang-musa:ergo-c6b7ca039e-musa52-py312-torch2.13",
   "deprecated": false,
   "dependencies": {
     "sglang-router": "0.3.2"
