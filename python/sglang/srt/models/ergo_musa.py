@@ -907,6 +907,13 @@ class ErgoMoE(nn.Module):
             os.environ.get("SGLANG_ERGO_LOAD_RECORD_INTERVAL", "1")
         )
         self._load_record_steps = 0
+        self._packed_count_record_dir = os.environ.get(
+            "SGLANG_ERGO_PACKED_COUNT_RECORD_DIR"
+        )
+        self._packed_count_record_interval = int(
+            os.environ.get("SGLANG_ERGO_PACKED_COUNT_RECORD_INTERVAL", "1")
+        )
+        self._packed_count_record_steps = 0
         if self._load_record_dir:
             self.register_buffer(
                 "_load_counts",
@@ -934,6 +941,11 @@ class ErgoMoE(nn.Module):
             os.environ.get("SGLANG_ERGO_EXPERT_BACKEND", "w4a8"),
             layer_id=layer_id,
         )
+        self._packed_forward_impl = self.experts.forward_packed
+        if self._packed_count_record_dir:
+            self._packed_forward_impl = (
+                self._forward_packed_with_optional_record
+            )
         from sglang.srt.runtime_context import get_parallel
 
         parallel = get_parallel()
@@ -959,6 +971,58 @@ class ErgoMoE(nn.Module):
         self._decode_replica_dispatch_info_ready = False
         self._decode_replica_candidates = None
         self._decode_replica_num_valid = None
+
+    def _forward_packed_with_optional_record(
+        self,
+        packed_hidden: torch.Tensor,
+        counts: torch.Tensor,
+        max_routes: int | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        self._record_packed_count(counts, max_routes)
+        return self.experts.forward_packed(
+            packed_hidden,
+            counts,
+            max_routes=max_routes,
+            **kwargs,
+        )
+
+    def _record_packed_count(
+        self, counts: torch.Tensor, max_routes: int | None
+    ) -> None:
+        """Record the physical per-local-expert DeepEP packed counts.
+
+        This is debug-only and disabled unless
+        SGLANG_ERGO_PACKED_COUNT_RECORD_DIR is set.  These are post-dispatch
+        physical slot counts; whether zero-weight dummy routes are counted
+        is exactly what this probe is meant to measure.
+        """
+        if not self._packed_count_record_dir:
+            return
+        step = self._packed_count_record_steps
+        self._packed_count_record_steps += 1
+        if step % self._packed_count_record_interval != 0:
+            return
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            rank = int(torch.distributed.get_rank())
+        else:
+            rank = int(os.environ.get("RANK", "0"))
+        os.makedirs(self._packed_count_record_dir, exist_ok=True)
+        payload = {
+            "layer": int(self.layer_id),
+            "rank": rank,
+            "step": step,
+            "max_routes": None if max_routes is None else int(max_routes),
+            "packed_count": counts.detach().to("cpu"),
+        }
+        torch.save(
+            payload,
+            os.path.join(
+                self._packed_count_record_dir,
+                f"packed_count_layer{self.layer_id}.rank{rank}"
+                f".step{step}.pt",
+            ),
+        )
 
     def forward(
         self,
@@ -1457,7 +1521,7 @@ class ErgoMoE(nn.Module):
                         topk.topk_weights,
                         self.experts.dispatch_num_experts,
                         functools.partial(
-                            self.experts.forward_packed,
+                            self._packed_forward_impl,
                             use_fused_w13=use_fused_prefill_w13,
                         ),
                         prefill_step,
@@ -1517,7 +1581,7 @@ class ErgoMoE(nn.Module):
                     dispatch_ids,
                     topk.topk_weights,
                     self.experts.dispatch_num_experts,
-                    self.experts.forward_packed,
+                    self._packed_forward_impl,
                     max_verify_tokens if use_verify_decode else max_decode_tokens,
                     # The graph runner cleans the shared low-latency buffer
                     # outside capture/replay when the batch shape changes, so
