@@ -321,6 +321,42 @@ BF16 gate 转成 FP32。
 all-reduce：前三者更慢或收益不稳定，BF16 all-reduce 在最终版本上反而
 使 8 并发聚合从 29.86 降到 28.96 token/s，因此保留 FP32 all-reduce。
 
+**4. 直接 canonical K-split 供给（2026-12-17）**
+
+在 `w4a8_grouped_m16_n64_ksplit_direct.cuh` 中重做操作数供给，仍保持
+M16N64K32、per-K32 A/W scale、K-split 和 FP32 partial ABI：
+
+- A 用 LDGSTS、packed W 用 pair-LUT 解码后直接写 canonical SMEM，
+  删除 plain SMEM 中转和对应的 CTA barrier。
+- 每轮合并供给两个 K32；两个 partial 分别 commit，用
+  `warpsquad_wait<1>`/`<0>` 让第二个 SQMMA 与第一组 scale 重叠。
+- `blocks_per_split` 为奇数时回退原 `w4a8_grouped_m16_n64_ksplit.cuh`，
+  偶数时走新路径；`skip_reduce` 和融合 epilogue 接口不变。
+- split 启发式暂不随 kernel 修改，避免把构造分布的最佳值直接当成
+  生产策略。
+
+非均匀 FP4/FP8 编码、独立变化的 per-K32 A/W scale 下，所有测试分布
+和 split 均 `max_abs=0`。E17/`max_rows=16` 的 W13+W2 合计：
+
+| 分布 | 原生产 K-split | 直接 canonical 最佳 split |
+| --- | ---: | ---: |
+| one_hot | 0.5294 ms | **0.1630 ms** |
+| all_1 | 5.6682 ms | **1.4337 ms** |
+| all_16 | 5.9856 ms | **1.5355 ms** |
+
+EP32 对应的 9 个本地 expert、`max_rows=32` 也复测通过：
+
+| 分布 | 原生产 K-split | 直接 canonical 最佳 split |
+| --- | ---: | ---: |
+| one_hot | 0.5197 ms | **0.1661 ms** |
+| all_1 | 3.0471 ms | **0.8005 ms** |
+| all_32 | 6.2858 ms | **1.5664 ms** |
+
+138 开发容器已完成 `TORCH_LIBRARY` 扩展编译、算子级 CPU 参考对拍、
+W13/W2 生产尺寸 smoke、`skip_reduce` partial 逐位对拍，以及 MUSA
+Graph 捕获/重放 10 次逐位一致。上述是 kernel/算子级结果，不是端到端
+吞吐；2K/8K/80K 仍需按原口径复测，80K 尚未复测。
+
 ### 最终 decode 端到端结果
 
 138/139 双机 TP16/EP16、FP8 KV、1M context：

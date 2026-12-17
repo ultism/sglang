@@ -17,6 +17,7 @@
 #include "w4a8_grouped_m16_dual_n64_tme.cuh"
 #include "w4a8_grouped_m16_dual_n64_tme_w13.cuh"
 #include "w4a8_grouped_m16_n64_ksplit.cuh"
+#include "w4a8_grouped_m16_n64_ksplit_direct.cuh"
 #include "w4a8_grouped_m16_pair_m.cuh"
 #include "router_gemm.cuh"
 #include "elementwise_ops.cuh"
@@ -1102,7 +1103,7 @@ void w4a8_grouped_m16_n64_ksplit(
   const int num_tasks = static_cast<int>(tasks.size(0));
   if (num_tasks == 0) return;
   musaStream_t stream = at::musa::getCurrentMUSAStream();
-  k32::m16_n64::launch_m16_n64_ksplit(
+  k32::m16_n64_direct::launch_m16_n64_ksplit_direct(
       a_q.data_ptr<uint8_t>(), packed_w.data_ptr<uint8_t>(),
       a_scale.data_ptr<float>(), w_scale.data_ptr<float>(),
       partial.data_ptr<float>(), output.data_ptr<float>(),
