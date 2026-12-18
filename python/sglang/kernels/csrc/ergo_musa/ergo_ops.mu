@@ -18,6 +18,7 @@
 #include "w4a8_grouped_m16_dual_n64_tme_w13.cuh"
 #include "w4a8_grouped_m16_n64_ksplit.cuh"
 #include "w4a8_grouped_m16_n64_ksplit_direct.cuh"
+#include "w4a8_grouped_m32_n64_ksplit_direct.cuh"
 #include "w4a8_grouped_m16_pair_m.cuh"
 #include "router_gemm.cuh"
 #include "elementwise_ops.cuh"
@@ -1060,7 +1061,9 @@ void w4a8_grouped_m16_n64_ksplit(
     int64_t k,
     int64_t k_split,
     int64_t max_padded,
-    bool skip_reduce) {
+    bool skip_reduce,
+    int64_t row_min,
+    int64_t row_max) {
   check_musa(a_q, "a_q");
   check_musa(a_scale, "a_scale");
   check_musa(packed_w, "packed_w");
@@ -1113,9 +1116,82 @@ void w4a8_grouped_m16_n64_ksplit(
           tasks.data_ptr<int32_t>()),
       num_tasks, experts, static_cast<int>(n), static_cast<int>(k),
       static_cast<int>(k_split), static_cast<int>(max_padded), stream,
-      skip_reduce);
+      skip_reduce, static_cast<int>(row_min), static_cast<int>(row_max));
 }
 
+
+void w4a8_grouped_m32_n64_ksplit(
+    const at::Tensor& a_q,
+    const at::Tensor& a_scale,
+    const at::Tensor& packed_w,
+    const at::Tensor& w_scale,
+    const at::Tensor& expert_rows,
+    const at::Tensor& input_offsets,
+    const at::Tensor& output_offsets,
+    const at::Tensor& tasks,
+    at::Tensor partial,
+    at::Tensor output,
+    int64_t n,
+    int64_t k,
+    int64_t k_split,
+    int64_t max_padded,
+    bool skip_reduce,
+    int64_t row_min,
+    int64_t row_max) {
+  check_musa(a_q, "a_q");
+  check_musa(a_scale, "a_scale");
+  check_musa(packed_w, "packed_w");
+  check_musa(w_scale, "w_scale");
+  check_musa(expert_rows, "expert_rows");
+  check_musa(input_offsets, "input_offsets");
+  check_musa(output_offsets, "output_offsets");
+  check_musa(tasks, "tasks");
+  check_musa(partial, "partial");
+  check_musa(output, "output");
+  TORCH_CHECK(a_q.scalar_type() == at::kByte, "a_q must be uint8");
+  TORCH_CHECK(a_scale.scalar_type() == at::kFloat, "a_scale must be fp32");
+  TORCH_CHECK(packed_w.scalar_type() == at::kByte, "packed_w must be uint8");
+  TORCH_CHECK(w_scale.scalar_type() == at::kFloat, "w_scale must be fp32");
+  TORCH_CHECK(expert_rows.scalar_type() == at::kInt,
+              "expert_rows must be int32");
+  TORCH_CHECK(input_offsets.scalar_type() == at::kInt,
+              "input_offsets must be int32");
+  TORCH_CHECK(output_offsets.scalar_type() == at::kInt,
+              "output_offsets must be int32");
+  TORCH_CHECK(tasks.scalar_type() == at::kInt, "tasks must be int32");
+  TORCH_CHECK(partial.scalar_type() == at::kFloat, "partial must be fp32");
+  TORCH_CHECK(output.scalar_type() == at::kFloat, "output must be fp32");
+  TORCH_CHECK(n % 64 == 0 && k % 32 == 0, "N must be 64-aligned, K 32-aligned");
+  TORCH_CHECK(k_split > 0 && (k / 32) % k_split == 0,
+              "K blocks must be divisible by k_split");
+  TORCH_CHECK(packed_w.dim() == 3 && packed_w.size(1) == n &&
+                  packed_w.size(2) == k / 2,
+              "packed_w must be [experts, N, K/2]");
+  TORCH_CHECK(w_scale.dim() == 3 && w_scale.size(1) == k / 32 &&
+                  w_scale.size(2) == n,
+              "w_scale must be [experts, K/32, N]");
+  TORCH_CHECK(tasks.dim() == 2 && tasks.size(1) == 3,
+              "tasks must be [num_tasks, 3]");
+  TORCH_CHECK(a_q.size(1) == k && a_scale.size(1) == k / 32,
+              "activation shape mismatch");
+  TORCH_CHECK(partial.numel() >= k_split * max_padded * n,
+              "partial buffer is too small");
+  const int experts = static_cast<int>(packed_w.size(0));
+  const int num_tasks = static_cast<int>(tasks.size(0));
+  if (num_tasks == 0) return;
+  musaStream_t stream = at::musa::getCurrentMUSAStream();
+  k32::m32_n64_direct::launch_m32_n64_ksplit_direct(
+      a_q.data_ptr<uint8_t>(), packed_w.data_ptr<uint8_t>(),
+      a_scale.data_ptr<float>(), w_scale.data_ptr<float>(),
+      partial.data_ptr<float>(), output.data_ptr<float>(),
+      expert_rows.data_ptr<int32_t>(), input_offsets.data_ptr<int32_t>(),
+      output_offsets.data_ptr<int32_t>(),
+      reinterpret_cast<const k32::grouped_contiguous::Task*>(
+          tasks.data_ptr<int32_t>()),
+      num_tasks, experts, static_cast<int>(n), static_cast<int>(k),
+      static_cast<int>(k_split), static_cast<int>(max_padded), stream,
+      skip_reduce, static_cast<int>(row_min), static_cast<int>(row_max));
+}
 
 void route_rmsnorm_normalize(
     const at::Tensor& expert_out,
@@ -1513,10 +1589,21 @@ TORCH_LIBRARY(ergo_musa, m) {
       "Tensor packed_w, Tensor w_scale, Tensor expert_rows, "
       "Tensor input_row_offsets, Tensor output_row_offsets, Tensor tasks, "
       "Tensor(a!) partial, Tensor(b!) output, int n, int k, int k_split, "
-      "int max_padded, bool skip_reduce) -> ()");
+      "int max_padded, bool skip_reduce, int row_min=0, "
+      "int row_max=2147483647) -> ()");
   m.impl(
       "w4a8_grouped_m16_n64_ksplit", torch::kMUSA,
       &w4a8_grouped_m16_n64_ksplit);
+  m.def(
+      "w4a8_grouped_m32_n64_ksplit(Tensor a_q, Tensor a_scale, "
+      "Tensor packed_w, Tensor w_scale, Tensor expert_rows, "
+      "Tensor input_row_offsets, Tensor output_row_offsets, Tensor tasks, "
+      "Tensor(a!) partial, Tensor(b!) output, int n, int k, int k_split, "
+      "int max_padded, bool skip_reduce, int row_min=0, "
+      "int row_max=2147483647) -> ()");
+  m.impl(
+      "w4a8_grouped_m32_n64_ksplit", torch::kMUSA,
+      &w4a8_grouped_m32_n64_ksplit);
   m.def(
       "route_rmsnorm_normalize(Tensor expert_out, Tensor expert_ids, "
       "Tensor norm_scales, Tensor(a!) normalized_out, int hidden, "

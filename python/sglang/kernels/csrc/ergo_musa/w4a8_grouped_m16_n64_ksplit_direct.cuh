@@ -30,7 +30,7 @@ __global__ __launch_bounds__(128) void w4a8_grouped_m16_n64_ksplit_direct_kernel
     const float* w_scale, float* partial_output, const int* expert_rows,
     const int* input_row_offsets, const int* output_row_offsets,
     const Task* tasks, int experts, int n_total, int k_total, int k_split,
-    int max_padded) {
+    int max_padded, int row_min, int row_max) {
   constexpr int M = 16;
   constexpr int N = 64;
   constexpr int K_ATOM = 32;
@@ -60,6 +60,8 @@ __global__ __launch_bounds__(128) void w4a8_grouped_m16_n64_ksplit_direct_kernel
   const Task task = tasks[blockIdx.x / k_split];
   if (task.expert < 0) return;
   const int expert = task.expert;
+  const int expert_row_count = expert_rows[expert];
+  if (expert_row_count < row_min || expert_row_count > row_max) return;
   const int tile_m = task.m_tile * M;
   const int tile_n = task.n_tile * N;
   const int valid_rows = max(0, min(M, expert_rows[expert] - tile_m));
@@ -236,7 +238,8 @@ inline void launch_m16_n64_ksplit_direct(
     const int* expert_rows, const int* input_row_offsets,
     const int* output_row_offsets, const Task* tasks, int task_count,
     int experts, int n_total, int k_total, int k_split, int max_padded,
-    musaStream_t stream, bool skip_reduce) {
+    musaStream_t stream, bool skip_reduce, int row_min = 0,
+    int row_max = 0x7fffffff) {
   if (n_total <= 0 || n_total % 64 != 0 || k_total % 32 != 0 ||
       experts <= 0 || task_count < 0 || k_split <= 0 ||
       (k_total / 32) % k_split != 0) {
@@ -244,6 +247,10 @@ inline void launch_m16_n64_ksplit_direct(
   }
   if (task_count == 0) return;
   if (((k_total / 32) / k_split) % 2 != 0) {
+    if (row_min != 0 || row_max != 0x7fffffff) {
+      throw std::invalid_argument(
+          "row-filtered direct K-split requires even K blocks per split");
+    }
     m16_n64::launch_m16_n64_ksplit(
         a_q, packed_w, a_scale, w_scale, partial, output, expert_rows,
         input_row_offsets, output_row_offsets, tasks, task_count, experts,
@@ -253,7 +260,7 @@ inline void launch_m16_n64_ksplit_direct(
   w4a8_grouped_m16_n64_ksplit_direct_kernel<<<task_count * k_split, 128, 0, stream>>>(
       a_q, packed_w, a_scale, w_scale, partial, expert_rows,
       input_row_offsets, output_row_offsets, tasks, experts, n_total,
-      k_total, k_split, max_padded);
+      k_total, k_split, max_padded, row_min, row_max);
   if (!skip_reduce) {
     const int max_rows = max_padded / experts;
     const int total = experts * max_rows * n_total;

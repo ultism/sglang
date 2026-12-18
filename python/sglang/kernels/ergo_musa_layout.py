@@ -35,11 +35,21 @@ from sglang.kernels.ergo_musa_ops import (
     w4a8_grouped_m16_dual_n64_tme_w13,
     w4a8_grouped_m16_n64_relu2_mxfp8,
     w4a8_grouped_m16_n64_ksplit,
+    w4a8_grouped_m32_n64_ksplit,
     w4a8_grouped_m16_pair_m,
 )
 
 TILE_M = 16
 TILE_N = 64
+
+
+def _m32_ksplit(n: int, k: int) -> int:
+    """Pick an M32 K-split with an even number of K32 blocks per split.""
+    split = 4 if n <= 4096 else 2
+    blocks = k // 32
+    while split > 1 and (blocks % split != 0 or (blocks // split) % 2 != 0):
+        split //= 2
+    return split
 
 
 def _device_layout(
@@ -169,6 +179,7 @@ def _w4a8_expert_forward_chunk(
     pre_scattered: bool = False,
     force_pair_m: bool | None = None,
     use_fused_w13: bool = False,
+    use_m32: bool = False,
 ) -> torch.Tensor:
     """Routed-expert W4A8 forward for one MoE layer.
 
@@ -200,6 +211,9 @@ def _w4a8_expert_forward_chunk(
         )
         and os.environ.get("SGLANG_ERGO_W4A8_PAIR_M", "1") == "1"
     )
+    use_m32 = bool(use_m32) and not use_tme and not use_pair_m
+    if use_m32 and layout is None:
+        raise ValueError("use_m32 requires a precomputed M32 task layout")
     use_ksplit = (
         (tokens <= 16 if force_ksplit is None else force_ksplit)
         and os.environ.get("SGLANG_ERGO_W4A8_KSPLIT", "1") == "1"
@@ -218,6 +232,8 @@ def _w4a8_expert_forward_chunk(
     route_rows = None if pre_scattered else layout["route_rows"]
     total_padded = layout["total_padded"]
     w13_tasks, w2_tasks = layout["tasks"]
+    m32_w13_split = _m32_ksplit(intermediate, hidden)
+    m32_w2_split = _m32_ksplit(hidden, intermediate)
     if use_tme:
         max_m_tiles = layout["max_m_tiles"]
         w13_tme_tasks = torch.empty(
@@ -305,7 +321,18 @@ def _w4a8_expert_forward_chunk(
             max_padded, intermediate, dtype=torch.float32,
             device=hidden_states.device,
         )
-        if use_pair_m:
+        if use_m32:
+            w13_partial = torch.empty(
+                m32_w13_split * max_padded * intermediate,
+                dtype=torch.float32,
+                device=hidden_states.device,
+            )
+            w4a8_grouped_m32_n64_ksplit(
+                q0, s0, up_proj, up_scale, counts, output_offsets,
+                output_offsets, w13_tasks, w13_partial, w13_out,
+                intermediate, hidden, m32_w13_split, max_padded, False,
+            )
+        elif use_pair_m:
             w4a8_grouped_m16_pair_m(
                 q0, s0, up_proj, up_scale, counts, output_offsets,
                 output_offsets, w13_tasks, w13_out, intermediate, hidden,
@@ -341,6 +368,17 @@ def _w4a8_expert_forward_chunk(
         w4a8_grouped_m16_dual_n64_tme(
             q1, s1, down_proj, down_scale, counts, output_offsets,
             output_offsets, w2_tme_tasks, w2_out, hidden, intermediate,
+        )
+    elif use_m32:
+        w2_partial = torch.empty(
+            m32_w2_split * max_padded * hidden,
+            dtype=torch.float32,
+            device=hidden_states.device,
+        )
+        w4a8_grouped_m32_n64_ksplit(
+            q1, s1, down_proj, down_scale, counts, output_offsets,
+            output_offsets, w2_tasks, w2_partial, w2_out, hidden,
+            intermediate, m32_w2_split, max_padded, False,
         )
     elif use_pair_m:
         w4a8_grouped_m16_pair_m(
@@ -541,7 +579,12 @@ def w4a8_packed_expert_forward_compact(
         ksplit_w2 = int(
             os.environ.get("SGLANG_ERGO_W4A8_COMPACT_W2_SPLIT", "8")
         )
-    if use_pair_m:
+    use_m32 = (
+        os.environ.get("SGLANG_ERGO_W4A8_M32", "0") == "1"
+        and max_rows > 16
+        and not use_pair_m
+    )
+    if use_pair_m or use_m32:
         max_m_pairs = (max_m_tiles + 1) // 2
         counts_pairs = ((counts + 31) >> 5) << 4
         tasks = []
@@ -590,6 +633,7 @@ def w4a8_packed_expert_forward_compact(
         ksplit_w13=ksplit_w13,
         ksplit_w2=ksplit_w2,
         use_fused_w13=use_fused_w13,
+        use_m32=use_m32,
     ).to(torch.bfloat16)
     packed_out = torch.zeros_like(packed_hidden)
     scatter_packed_compact(
@@ -648,16 +692,6 @@ def w4a8_packed_expert_forward(
     task_counts = (
         torch.full_like(counts, max_rows) if uniform_tasks else counts
     )
-    tasks = []
-    for n_tile in (intermediate // TILE_N, hidden // TILE_N):
-        task = torch.empty(
-            (local_experts * max_m_tiles * n_tile, 3),
-            dtype=torch.int32,
-            device=device,
-        )
-        build_tasks(task_counts, local_experts, max_m_tiles, n_tile, task)
-        tasks.append(task)
-    w13_tasks, w2_tasks = tasks
 
     if force_ksplit is None:
         force_ksplit = max_rows <= 128
@@ -665,6 +699,49 @@ def w4a8_packed_expert_forward(
         bool(force_ksplit)
         and os.environ.get("SGLANG_ERGO_W4A8_KSPLIT", "1") == "1"
     )
+    use_m32 = (
+        os.environ.get("SGLANG_ERGO_W4A8_M32", "0") == "1"
+        and max_rows > 16
+        and use_ksplit
+    )
+    if use_m32:
+        max_m_pairs = (max_m_tiles + 1) // 2
+        counts_m32 = ((task_counts + 31) >> 5) << 4
+        tasks16 = []
+        tasks32 = []
+        for n_tile in (intermediate // TILE_N, hidden // TILE_N):
+            task16 = torch.empty(
+                (local_experts * max_m_tiles * n_tile, 3),
+                dtype=torch.int32,
+                device=device,
+            )
+            build_tasks(
+                task_counts, local_experts, max_m_tiles, n_tile, task16
+            )
+            tasks16.append(task16)
+            task32 = torch.empty(
+                (local_experts * max_m_pairs * n_tile, 3),
+                dtype=torch.int32,
+                device=device,
+            )
+            build_tasks(
+                counts_m32, local_experts, max_m_pairs, n_tile, task32
+            )
+            tasks32.append(task32)
+        w13_tasks16, w2_tasks16 = tasks16
+        w13_tasks32, w2_tasks32 = tasks32
+        w13_tasks, w2_tasks = w13_tasks16, w2_tasks16
+    else:
+        tasks = []
+        for n_tile in (intermediate // TILE_N, hidden // TILE_N):
+            task = torch.empty(
+                (local_experts * max_m_tiles * n_tile, 3),
+                dtype=torch.int32,
+                device=device,
+            )
+            build_tasks(task_counts, local_experts, max_m_tiles, n_tile, task)
+            tasks.append(task)
+        w13_tasks, w2_tasks = tasks
     use_tme = (
         not use_ksplit
         and intermediate % 128 == 0
@@ -705,12 +782,34 @@ def w4a8_packed_expert_forward(
         )
     w13_split = ksplit_w13
     w2_split = ksplit_w2
+    m32_w13_split = _m32_ksplit(intermediate, hidden)
+    m32_w2_split = _m32_ksplit(hidden, intermediate)
 
     q1 = torch.empty(rows, intermediate, dtype=torch.uint8, device=device)
     s1 = torch.empty(
         rows, intermediate // 32, dtype=torch.float32, device=device
     )
-    if use_ksplit:
+    if use_m32:
+        w13_partial = torch.empty(
+            m32_w13_split * rows * intermediate,
+            dtype=torch.float32,
+            device=device,
+        )
+        w4a8_grouped_m16_n64_ksplit(
+            q0, s0, up_proj, up_scale, task_counts, offsets, offsets,
+            w13_tasks16, w13_partial, w13_partial, intermediate, hidden,
+            m32_w13_split, rows, True, 0, 16,
+        )
+        w4a8_grouped_m32_n64_ksplit(
+            q0, s0, up_proj, up_scale, task_counts, offsets, offsets,
+            w13_tasks32, w13_partial, w13_partial, intermediate, hidden,
+            m32_w13_split, rows, True, 17, 2147483647,
+        )
+        relu2_mxfp8_ksplit_packed(
+            w13_partial.view(m32_w13_split, rows, intermediate),
+            q1, s1, counts, max_rows, intermediate, m32_w13_split,
+        )
+    elif use_ksplit:
         w13_partial = torch.empty(
             w13_split * rows * intermediate,
             dtype=torch.float32,
@@ -766,7 +865,33 @@ def w4a8_packed_expert_forward(
     normalized = torch.zeros(
         rows, hidden, dtype=torch.bfloat16, device=device
     )
-    if use_ksplit:
+    if use_m32:
+        w2_partial = torch.empty(
+            m32_w2_split * rows * hidden, dtype=torch.float32, device=device
+        )
+        w4a8_grouped_m16_n64_ksplit(
+            q1, s1, down_proj, down_scale, task_counts, offsets, offsets,
+            w2_tasks16, w2_partial, w2_partial, hidden, intermediate,
+            m32_w2_split, rows, True, 0, 16,
+        )
+        w4a8_grouped_m32_n64_ksplit(
+            q1, s1, down_proj, down_scale, task_counts, offsets, offsets,
+            w2_tasks32, w2_partial, w2_partial, hidden, intermediate,
+            m32_w2_split, rows, True, 17, 2147483647,
+        )
+        route_rmsnorm_normalize_ksplit_packed_bf16(
+            w2_partial.view(m32_w2_split, rows, hidden),
+            row_experts,
+            expert_norm_scale,
+            normalized,
+            counts,
+            max_rows,
+            hidden,
+            local_experts,
+            eps,
+            m32_w2_split,
+        )
+    elif use_ksplit:
         w2_partial = torch.empty(
             w2_split * rows * hidden, dtype=torch.float32, device=device
         )
